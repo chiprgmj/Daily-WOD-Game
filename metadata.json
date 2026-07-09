@@ -1,0 +1,6 @@
+{
+  "name": "Daily Quest WOD",
+  "description": "AI 코치가 용사의 목표를 매일 마이크로 퀘스트(WOD)로 분해 및 설계해주는 레트로 게임 스타일의 데일리 플래너 및 성취 보드",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
