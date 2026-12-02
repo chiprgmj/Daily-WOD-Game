@@ -3,7 +3,7 @@ import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { poolCounts, dedupeQuests } from "./poolQuality";
-import { generateWithFallback, checkAndRecord, refund, identify, AllModelsFailedError, MODEL_CHAIN, LIMITS, effectiveChain, availableModels } from "./aiGuard";
+import { needsSearch, SEARCH_MODE, generateWithFallback, checkAndRecord, refund, identify, AllModelsFailedError, MODEL_CHAIN, LIMITS, effectiveChain, availableModels } from "./aiGuard";
 
 
 const app = express();
@@ -183,6 +183,10 @@ app.post("/api/coach/pool", async (req, res) => {
   const counts = poolCounts(targetGoals);
   const list = (arr: any) => (Array.isArray(arr) ? arr.filter(Boolean).map(String).slice(0, 15) : []);
 
+  // 최신 정보가 필요한 마일스톤형 목표가 있을 때만 구글 검색 연동을 켬
+  const searchFlags = targetGoals.map((g: any) => needsSearch(g));
+  const useSearch = searchFlags.some(Boolean);
+
   const goalLines = targetGoals.map((g: any, i: number) => {
     const done = list(g.doneNames).length > 0
       ? `\n    · 이미 완료한 퀘스트(이 다음 단계부터 이어서 설계): ${list(g.doneNames).join(" / ")}` : "";
@@ -190,7 +194,7 @@ app.post("/api/coach/pool", async (req, res) => {
       ? `\n    · 용사가 즐겨 완료한 퀘스트(이런 결을 살릴 것): ${list(g.liked).join(" / ")}` : "";
     const rejected = list(g.rejected).length > 0
       ? `\n    · 용사가 버린 퀘스트(이런 종류는 피할 것): ${list(g.rejected).join(" / ")}` : "";
-    return `- id:"${g.id}" 목표:"${g.name}" → 퀘스트 ${counts[i]}개 / 기한:${g.deadline || "없음"} 중요도(별):${g.stars || 1}개 / 수련 패턴:${g.type || "auto"} / 누적 ${g.spent || 0}분 수행${g.note ? ` / 현재 상태(메모): ${g.note}` : ""}${g.guideRequest ? ` / 가이드에게 전하는 상세 요청사항: ${g.guideRequest}` : ""}${done}${liked}${rejected}`;
+    return `- id:"${g.id}" 목표:"${g.name}" → 퀘스트 ${counts[i]}개 / 기한:${g.deadline || "없음"} 중요도(별):${g.stars || 1}개 / 수련 패턴:${g.type || "auto"} / 누적 ${g.spent || 0}분 수행${g.note ? ` / 현재 상태(메모): ${g.note}` : ""}${g.guideRequest ? ` / 가이드에게 전하는 상세 요청사항: ${g.guideRequest}` : ""}${done}${liked}${rejected}${searchFlags[i] ? "\n    · [최신 정보 확인] 구글 검색으로 현재 시험 일정·출제 범위·공식 자료 등을 확인해 단계 설계에 반영할 것" : ""}`;
   }).join("\n");
 
   const system = "You are a professional, helpful, and retro-game-styled NPC AI coach named Guild Guide. Respond only with the requested JSON.";
@@ -233,7 +237,7 @@ ${goalLines}
       const parsed = parseJsonFromText(text);
       if (!Array.isArray(parsed?.pools) || parsed.pools.length === 0) throw new Error("Invalid pool JSON");
       return parsed;
-    });
+    }, { search: useSearch });
 
     // 이름이 거의 같은 퀘스트와 이미 완료한 퀘스트의 반복을 걸러내고, 비율을 기록 (품질 확인용)
     const stats: { goalId: string; requested: number; received: number; duplicates: number }[] = [];
@@ -247,7 +251,7 @@ ${goalLines}
       pool.quests = kept;
       stats.push({ goalId: pool.goal_id, requested: idx >= 0 ? counts[idx] : 0, received: raw.length, duplicates: removed });
     });
-    console.log(`[pool] model=${model}`, JSON.stringify(stats));
+    console.log(`[pool] model=${model} search=${useSearch}`, JSON.stringify(stats));
 
     // 유튜브 검색어가 있는 퀘스트만 실제 영상 추천을 붙임 (YouTube API 할당량 보호를 위해 상한)
     let ytCount = 0;
@@ -264,7 +268,7 @@ ${goalLines}
         delete q.youtube_query;
       }
     }
-    res.json({ model, pools: result.pools, stats });
+    res.json({ model, search: useSearch, pools: result.pools, stats });
   } catch (error: any) {
     refund(who.key); // 설계에 실패했으면 한도를 깎지 않음
     console.error("Pool generation error:", error);
@@ -284,7 +288,7 @@ ${goalLines}
 // 현재 설정 확인용 (민감 정보 없음): 선호 순서, 실제 사용 순서, 이 키로 쓸 수 있는 모델, 한도
 app.get("/api/coach/limits", async (_req, res) => {
   const [chain, available] = await Promise.all([effectiveChain(), availableModels()]);
-  res.json({ preferred: MODEL_CHAIN, chain, available, limits: LIMITS });
+  res.json({ preferred: MODEL_CHAIN, chain, available, searchMode: SEARCH_MODE, limits: LIMITS });
 });
 
 // Vite Middleware for development, or static serving for production

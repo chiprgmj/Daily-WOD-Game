@@ -186,9 +186,21 @@ export async function effectiveChain(): Promise<string[]> {
   return chain.length > 0 ? chain : MODEL_CHAIN;
 }
 
-// 구글 검색 연동(grounding)은 별도 할당량을 쓰므로, 막히면 한동안 검색 없이 호출
-const USE_SEARCH = process.env.AI_USE_SEARCH !== "false";
-let searchBlockedUntil = 0;
+// 구글 검색 연동(grounding)은 별도 할당량을 쓰므로 기본은 끄고, 필요한 목표에만 켬
+// AI_SEARCH_MODE: "auto"(기본, 최신 정보가 필요한 마일스톤형 목표에만) | "always" | "never"
+export const SEARCH_MODE = (process.env.AI_SEARCH_MODE || "auto").toLowerCase();
+let searchBlockedUntil = 0; // 검색이 할당량에 막히면 1시간 동안 끔
+
+// 시험·자격증·채용·대회처럼 일정과 범위가 바뀌는 목표를 알아보는 단서
+const CURRENT_INFO_HINT = /시험|자격증|기사|산업기사|기능사|토익|토플|텝스|오픽|아이엘츠|jlpt|hsk|공무원|임용|수능|입시|편입|면접|채용|공고|취업|이직|대회|공모전|올림피아드|접수|일정|출제|개정|최신|트렌드|exam|toeic|toefl|ielts|certif|license|interview/i;
+
+/** 이 목표에 검색이 필요한가: 마일스톤형이면서 최신 정보가 필요한 경우만 */
+export function needsSearch(g: { name?: string; note?: string; guideRequest?: string; patternHint?: string; type?: string }): boolean {
+  if (SEARCH_MODE === "never") return false;
+  if (SEARCH_MODE === "always") return true;
+  const milestone = g.type === "milestone" || (g.type !== "habit" && g.patternHint === "milestone");
+  return milestone && CURRENT_INFO_HINT.test(`${g.name || ""} ${g.note || ""} ${g.guideRequest || ""}`);
+}
 
 /** 할당량 오류 본문에서 어떤 할당량에 걸렸는지 추출 */
 function quotaDetail(e: any): { quotaId?: string; quotaValue?: string; retryDelay?: string } {
@@ -208,6 +220,7 @@ export async function generateWithFallback<T>(
   prompt: string,
   system: string,
   parse: (text: string) => T,
+  opts: { search?: boolean } = {},
 ): Promise<{ model: string; result: T }> {
   let sawQuota = false;
   let lastError: any = null;
@@ -219,7 +232,7 @@ export async function generateWithFallback<T>(
   for (const model of available.length > 0 ? available : chain) {
     const isGemma = model.startsWith("gemma");
     // 검색을 쓸 수 있으면 검색 포함 → 할당량에 막히면 같은 모델로 검색 없이 한 번 더
-    const variants = !isGemma && USE_SEARCH && Date.now() >= searchBlockedUntil ? [true, false] : [false];
+    const variants = !isGemma && opts.search && Date.now() >= searchBlockedUntil ? [true, false] : [false];
     for (const search of variants) {
       try {
         const response = await getClient().models.generateContent({
@@ -229,7 +242,8 @@ export async function generateWithFallback<T>(
         });
         const text = response.text;
         if (!text) throw new Error("Empty response");
-        return { model: search ? model : `${model} (검색 없이)`, result: parse(text) };
+        // 검색을 원했는데 빼고 성공한 경우에만 표시
+        return { model: !search && opts.search ? `${model} (검색 없이)` : model, result: parse(text) };
       } catch (e: any) {
         lastError = e;
         const quota = isQuotaError(e);
