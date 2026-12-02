@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import {
   type PoolGoal, buildDailyQuests, localCoachNote, needsNewPool, needsRefill, normalizePool,
-  mergePool, poolKeyOf, doneNamesOf, isActive, patternOf, preferenceOf,
+  mergePool, poolKeyOf, isMajorEdit, doneNamesOf, isActive, patternOf, preferenceOf,
 } from "./questPool";
 import { auth, db, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, setDoc, onSnapshot, User, deleteDoc } from "./firebase";
 
@@ -1360,21 +1360,22 @@ export default function DailyQuestWOD() {
 
         // 요청한 목표만, 그 사이 내용이 바뀌지 않았을 때만 반영
         const sentKeys = Object.fromEntries(targets.map((g) => [g.id, poolKeyOf(g)]));
+        // 요청 사이에 목표가 크게 바뀌었으면 그 결과는 버림 (작은 수정은 그대로 반영)
         const apply = (gs: Goal[]): Goal[] => gs.map((g) => {
           const p = byId[g.id];
-          if (!p || sentKeys[g.id] !== poolKeyOf(g)) return g;
+          if (!p || isMajorEdit(sentKeys[g.id], g)) return g;
           const fresh = normalizePool(p.quests);
           if (fresh.length === 0) return g;
           const pool = mergePool(g, fresh, days);
           const ids = new Set(pool.map((x) => x.id));
-          return {
+          const updated: Goal = {
             ...g,
             pool,
             poolRejected: (g.poolRejected || []).filter((id) => ids.has(id)), // 사라진 항목 기록은 정리
-            poolKey: poolKeyOf(g),
             poolPattern: p.pattern === "milestone" || p.pattern === "habit" ? p.pattern : g.poolPattern,
             poolCreatedAt: today,
           };
+          return { ...updated, poolKey: poolKeyOf(updated) }; // 패턴 판단까지 반영한 키
         });
         setGoals((gs) => apply(gs));
         return apply(baseGoals);

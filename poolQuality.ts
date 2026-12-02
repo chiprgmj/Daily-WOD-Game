@@ -1,3 +1,5 @@
+import { similarity } from "./src/questPool";
+
 // ─────────────────────────────────────────────
 // 퀘스트 풀 품질 관리: 풀 크기 계산, 이름이 거의 같은 퀘스트 걸러내기
 // ─────────────────────────────────────────────
@@ -15,34 +17,6 @@ export function poolCounts(goals: { patternHint?: string }[]): number[] {
   if (sum <= POOL_TOTAL_CAP) return base;
   const ratio = POOL_TOTAL_CAP / sum;
   return base.map((n) => Math.max(POOL_MIN_PER_GOAL, Math.floor(n * ratio)));
-}
-
-/**
- * 비교용 정규화: 공백·기호 제거.
- * ignoreNumbers면 숫자도 제거 → 습관형의 "영단어 15개"와 "영단어 20개"를 같은 퀘스트로 봄.
- * (마일스톤형은 "챕터 3", "챕터 4"처럼 숫자가 진행 단계라서 숫자를 남김)
- */
-function norm(s: string, ignoreNumbers = false): string {
-  const t = String(s || "").toLowerCase().replace(/[\s\p{P}\p{S}]/gu, "");
-  return ignoreNumbers ? t.replace(/\d+/g, "") : t;
-}
-
-function bigrams(s: string): Set<string> {
-  const out = new Set<string>();
-  for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
-  if (s.length === 1) out.add(s);
-  return out;
-}
-
-/** 두 이름의 유사도 (글자 2개 묶음 기준 자카드, 0~1) */
-export function similarity(a: string, b: string, ignoreNumbers = false): number {
-  const na = norm(a, ignoreNumbers), nb = norm(b, ignoreNumbers);
-  if (!na || !nb) return 0;
-  if (na === nb) return 1;
-  const A = bigrams(na), B = bigrams(nb);
-  let inter = 0;
-  for (const x of A) if (B.has(x)) inter++;
-  return inter / (A.size + B.size - inter);
 }
 
 /** 중복 제거: 목록 안에서 서로 비슷한 것, 그리고 이미 한 퀘스트(avoid)와 비슷한 것을 뺌 */

@@ -27,7 +27,7 @@ export interface PoolGoal {
   type?: "milestone" | "habit" | "auto";
   status?: "active" | "completed" | "failed";
   pool?: PoolQuest[];
-  poolKey?: string;        // 풀을 만들 때의 목표 내용 요약 (내용이 바뀌면 새 풀 필요)
+  poolKey?: string;        // 풀을 만들 때의 핵심 내용(이름·패턴·요청사항). 크게 바뀌면 새 풀 필요
   poolPattern?: Pattern;   // 'auto' 목표에 대해 AI가 판단한 패턴
   poolCreatedAt?: string;  // YYYY-MM-DD
   poolRejected?: string[]; // 사용자가 삭제하거나 재설계로 버린 풀 항목 id (다시 내보내지 않음)
@@ -59,9 +59,90 @@ export const POOL_MAX_AGE_DAYS = 30;       // 안전장치: 거의 안 써도 �
 const clampMin = (m: number) => Math.max(10, Math.min(90, Math.round(Number(m) || 30)));
 const uid = (): string => Math.random().toString(36).slice(2, 9);
 
-/** 목표 내용이 바뀌었는지 판단하기 위한 키 */
+// ── 이름 유사도 (풀 중복 걸러내기, 목표 수정의 크기 판단에 사용) ──
+/**
+ * 비교용 정규화: 공백·기호 제거.
+ * ignoreNumbers면 숫자도 제거 → 습관형의 "영단어 15개"와 "영단어 20개"를 같은 것으로 봄.
+ */
+function normText(s: string, ignoreNumbers = false): string {
+  const t = String(s || "").toLowerCase().replace(/[\s\p{P}\p{S}]/gu, "");
+  return ignoreNumbers ? t.replace(/\d+/g, "") : t;
+}
+function bigrams(s: string): Set<string> {
+  const out = new Set<string>();
+  for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
+  if (s.length === 1) out.add(s);
+  return out;
+}
+/** 두 문장의 유사도 (글자 2개 묶음 기준 자카드, 0~1). 둘 다 비어 있으면 1 */
+export function similarity(a: string, b: string, ignoreNumbers = false): number {
+  const na = normText(a, ignoreNumbers), nb = normText(b, ignoreNumbers);
+  if (!na && !nb) return 1;
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  const A = bigrams(na), B = bigrams(nb);
+  let inter = 0;
+  for (const x of A) if (B.has(x)) inter++;
+  return inter / (A.size + B.size - inter);
+}
+
+// ── 목표 수정의 크기 판단 ──
+// 새 풀이 필요한 "큰 수정": 이름이 다른 목표가 될 만큼 바뀜, 패턴(마일스톤/습관) 변경, 요청사항이 크게 바뀜.
+// 기한·메모 변경이나 오탈자 수준의 수정은 바로 AI를 부르지 않고, 다음 보충 때 최신 내용으로 반영됨.
+export const MAJOR_EDIT_SIMILARITY = 0.6; // 이보다 덜 비슷하면 큰 수정
+
+/** 편집 거리 기반 유사도 (짧은 이름의 오탈자 판단용, 0~1) */
+function editSimilarity(a: string, b: string): number {
+  const x = normText(a), y = normText(b);
+  if (!x && !y) return 1;
+  if (!x || !y) return 0;
+  const dp = Array.from({ length: y.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= x.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= y.length; j++) {
+      const tmp = dp[j];
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (x[i - 1] === y[j - 1] ? 0 : 1));
+      prev = tmp;
+    }
+  }
+  return 1 - dp[y.length] / Math.max(x.length, y.length);
+}
+
+/** 수정 전후가 같은 목표로 볼 만큼 비슷한가 (오탈자·보완은 비슷함으로 판단) */
+const sameEnough = (a: string, b: string) =>
+  Math.max(similarity(a, b), editSimilarity(a, b)) >= MAJOR_EDIT_SIMILARITY;
+
+interface PoolBasis { name: string; pattern: string; request: string }
+
+function basisOf(g: PoolGoal): PoolBasis {
+  return { name: g.name, pattern: patternOf(g), request: g.guideRequest || "" };
+}
+
+/** 풀을 만들 때 저장하는 핵심 내용 키 */
 export function poolKeyOf(g: PoolGoal): string {
-  return [g.name, g.note || "", g.type || "auto", g.guideRequest || "", g.deadline || ""].join("|");
+  return JSON.stringify(basisOf(g));
+}
+
+function parseKey(key: string): PoolBasis | null {
+  try {
+    const b = JSON.parse(key);
+    if (b && typeof b.name === "string") return { name: b.name, pattern: b.pattern || "", request: b.request || "" };
+  } catch {
+    // 이전 형식 "이름|메모|패턴|요청|기한" 호환
+    const parts = key.split("|");
+    if (parts.length >= 5) return { name: parts[0], pattern: parts[2], request: parts[3] };
+  }
+  return null;
+}
+
+/** 저장된 키와 지금 목표를 비교해 큰 수정인지 판단 */
+export function isMajorEdit(key: string | undefined, g: PoolGoal): boolean {
+  const before = key ? parseKey(key) : null;
+  if (!before) return true;
+  const now = basisOf(g);
+  const patternChanged = before.pattern !== now.pattern && !(before.pattern === "auto" || !before.pattern);
+  return patternChanged || !sameEnough(before.name, now.name) || !sameEnough(before.request, now.request);
 }
 
 export function isActive(g: PoolGoal): boolean {
@@ -96,7 +177,7 @@ export function poolUsage(days: DaysMap): { done: Set<string>; lastAssigned: Rec
 
 /** 풀이 아예 없거나 목표 내용이 바뀌어 새로 만들어야 하는가 */
 export function needsNewPool(g: PoolGoal): boolean {
-  return !g.pool || g.pool.length === 0 || g.poolKey !== poolKeyOf(g);
+  return !g.pool || g.pool.length === 0 || isMajorEdit(g.poolKey, g);
 }
 
 /** 버리지 않은 풀 항목 */
