@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { auth, db, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, setDoc, onSnapshot, User, getDoc, deleteDoc } from "./firebase";
+import { auth, db, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, setDoc, onSnapshot, User, deleteDoc } from "./firebase";
 
 // ─────────────────────────────────────────────
 // 데일리 퀘스트 WOD v2 — AI 코치가 큰 목표를 오늘의 퀘스트로 쪼개주는 앱
@@ -84,7 +84,7 @@ const C = {
 const GOAL_COLORS = ["#E8B44C", "#7BC98F", "#6FA8DC", "#C08BD6", "#E07A6B", "#5FC9C0"];
 
 // 포인트 경제: 소모 비용과 보상
-const COST = { EDIT: 10, ADD: 5, DELETE: 15, REGEN: 20 };
+const COST = { ADD: 5, DELETE: 15, REGEN: 20 };
 const REWARD = { QUEST: 15, ALLCLEAR: 30 };
 // 미수행 패널티: 지난 날 미완료 퀘스트 1개당 차감 (하루 상한 있음)
 const PENALTY = { PER_QUEST: 5, DAILY_CAP: 15 };
@@ -494,54 +494,6 @@ const LOOT: Record<string, string[]> = {
   rest:   ["모닥불의 온기로 HP가 가득 찼다 🔥", "충분한 휴식, 내일의 검이 더 날카로워진다 🌙"],
 };
 
-function renderTextWithLinks(text: string) {
-  if (!text) return null;
-  const regex = /(\[([^\]]+)\]\((https?:\/\/[^\s\)]+)\))|(https?:\/\/[^\s\)]+)/g;
-  const parts = [];
-  let lastIndex = 0;
-  let match;
-  const localRegex = new RegExp(regex);
-  while ((match = localRegex.exec(text)) !== null) {
-    const matchIndex = match.index;
-    if (matchIndex > lastIndex) {
-      parts.push(text.substring(lastIndex, matchIndex));
-    }
-    if (match[1]) {
-      const label = match[2];
-      const url = match[3];
-      parts.push(
-        <a
-          key={matchIndex}
-          href={url}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-[#6FA8DC] hover:text-[#8fc0ef] underline font-semibold break-all transition-all inline-flex items-center gap-1"
-        >
-          {label}
-        </a>
-      );
-    } else {
-      const url = match[4] || match[0];
-      parts.push(
-        <a
-          key={matchIndex}
-          href={url}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-[#6FA8DC] hover:text-[#8fc0ef] underline font-semibold break-all transition-all inline-flex items-center gap-1"
-        >
-          {url}
-        </a>
-      );
-    }
-    lastIndex = localRegex.lastIndex;
-  }
-  if (lastIndex < text.length) {
-    parts.push(text.substring(lastIndex));
-  }
-  return <>{parts}</>;
-}
-
 function todayKey(offset = 0): string {
   const d = new Date();
   d.setDate(d.getDate() + offset);
@@ -605,18 +557,6 @@ function isDeepEqual(a: any, b: any): boolean {
     return true;
   }
   return false;
-}
-
-function findQuestInDays(daysObj: any, qid: string): { quest: any; date: string } | null {
-  if (!daysObj || typeof daysObj !== "object") return null;
-  for (const date in daysObj) {
-    const quests = daysObj[date]?.quests;
-    if (Array.isArray(quests)) {
-      const quest = quests.find((q: any) => q && q.id === qid);
-      if (quest) return { quest, date };
-    }
-  }
-  return null;
 }
 
 const STORAGE_KEY = "wod-state-v2";
@@ -765,7 +705,6 @@ export default function DailyQuestWOD() {
   const [breakPromptFor, setBreakPromptFor] = useState<string | null>(null);
   const [breakRemaining, setBreakRemaining] = useState<number>(0);
   const [breakRunning, setBreakRunning] = useState<boolean>(false);
-  const breakTickRef = useRef<any>(null);
 
   // ── 폼 상태 ──
   const [goalName, setGoalName] = useState<string>("");
@@ -781,11 +720,6 @@ export default function DailyQuestWOD() {
   const [editGoalStars, setEditGoalStars] = useState<number>(0);
   const [editGoalGuideRequest, setEditGoalGuideRequest] = useState<string>("");
   const [editGoalType, setEditGoalType] = useState<"milestone" | "habit" | "auto">("auto");
-  const [editingId, setEditingId] = useState<string | null>(null);  // 수정 중인 퀘스트 id
-  const [editName, setEditName] = useState<string>("");
-  const [editMin, setEditMin] = useState<number | string>(30);
-  const [editReason, setEditReason] = useState<string>("직접 수정한 퀘스트");
-  const [editAction, setEditAction] = useState<string>("");
   const [showAdd, setShowAdd] = useState<boolean>(false);     // 퀘스트 추가 폼 표시
   const [addName, setAddName] = useState<string>("");
   const [addMin, setAddMin] = useState<number | string>(30);
@@ -1703,83 +1637,6 @@ export default function DailyQuestWOD() {
   }
 
   // ── 퀘스트 수정/추가/삭제 (포인트 소모) ──
-  function startEdit(q: Quest) {
-    setEditingId(q.id);
-    setEditName(q.name);
-    setEditMin(q.minutes);
-    setEditReason("직접 수정한 퀘스트");
-    setEditAction(q.action || "");
-  }
-
-  function saveEdit() {
-    if (!spend(COST.EDIT, "퀘스트 변경")) return;
-    setDays((d) => ({
-      ...d,
-      [today]: {
-        ...d[today],
-        quests: d[today].quests.map((q) =>
-          q.id === editingId ? { ...q, name: editName.trim() || q.name, minutes: Math.max(10, Math.min(90, Number(editMin) || q.minutes)), reason: editReason, action: editAction || q.action } : q
-        ),
-      },
-    }));
-    setEditingId(null);
-    showToast(`퀘스트를 변경했다 (-${COST.EDIT}P)`);
-  }
-  async function suggestEdit(q: Quest) {
-    if (generatingRef.current) return;
-    const goal = goals.find(g => g.id === q.goalId);
-    generatingRef.current = true;
-    setGenerating(true);
-    try {
-      const response = await fetch("/api/coach/suggestEdit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          goalName: goal?.name || "",
-          currentName: editName,
-          currentMinutes: editMin
-        })
-      });
-
-      if (!response.ok) {
-        let isQuota = response.status === 429;
-        try {
-          const errData = await response.json();
-          if (errData?.code === "QUOTA_EXCEEDED") {
-            isQuota = true;
-          }
-        } catch (_) {}
-        const errObj: any = new Error("Failed to suggest quest edit");
-        if (isQuota) {
-          errObj.code = "QUOTA_EXCEEDED";
-        }
-        throw errObj;
-      }
-
-      const data = await response.json();
-      if (data.quest) {
-        setEditName(data.quest.name);
-        setEditMin(data.quest.minutes);
-        setEditReason(data.quest.reason || "가이드 추천 퀘스트");
-        if (data.quest.action) setEditAction(data.quest.action);
-        showToast("가이드의 조언이 반영되었습니다.");
-      } else if (data.error) {
-        showToast("길드 가이드가 바쁩니다. 잠시 후 다시 시도해주세요. (AI 모델 혼잡)");
-      }
-    } catch (e: any) {
-      console.warn(e);
-      if (e?.code === "QUOTA_EXCEEDED") {
-        setQuotaExceededModalOpen(true);
-      } else {
-        showToast("조언을 가져오는데 실패했습니다.");
-      }
-    } finally {
-      generatingRef.current = false;
-      setGenerating(false);
-    }
-  }
-
-
   
   async function addAiQuest() {
     if (generatingRef.current) return;
@@ -2365,8 +2222,6 @@ export default function DailyQuestWOD() {
     });
   }
   const goalTotals = goals.map((g) => ({ ...g, min: totalMinutesOf(g.id) }));
-  const activeQ = todayQuests.find((q) => q.id === activeQuest);
-
   if (!loaded) {
     return (
       <div style={{ background: C.bg, color: C.sub }} className="min-h-screen flex items-center justify-center">

@@ -1,7 +1,7 @@
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import fs from "fs";
 
@@ -435,93 +435,6 @@ ${historyLines && historyLines.length > 0 ? historyLines.join("\n") : "기록 �
 });
 
 
-app.post("/api/coach/suggestEdit", async (req, res) => {
-  try {
-    const { goalName, currentName, currentMinutes } = req.body;
-    const client = getAIClient();
-    const prompt = `너는 16비트 레트로 게임의 현명한 길드 가이드다. 사용자를 '용사'로 지칭한다.
-용사가 기존의 퀘스트를 수정하려고 조언을 구하고 있다.
-관련 목표: ${goalName || "일반 수련"}
-현재 퀘스트 이름: ${currentName}
-현재 배정된 시간: ${currentMinutes}분
-
-이 퀘스트를 더 구체적이고 당장 실행하기 좋게 다듬어 주거나, 목표에 맞게 더 좋은 방향으로 개선해라.
-만약 현재 이름이 너무 추상적이라면(예: '코딩하기'), 구체적인 행동(예: 'React 컴포넌트 1개 리팩토링')으로 바꿔라.
-시간은 10분에서 90분 사이로 제안하되, 기존 시간을 참고하라.
-
-반드시 아래 JSON 스키마를 엄격하게 지켜라:
-{
-  "name": "구체적인 행동",
-  "minutes": 30,
-  "reason": "왜 이렇게 변경하는게 더 좋은지 짧은 조언 (길드 가이드 말투)",
-  "action": "battle|mine|build|study|train|rest 중 하나"
-}`;
-
-    const response = await client.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json"
-      }
-    });
-
-    const text = response.text || "{}";
-    const result = JSON.parse(text);
-    res.json({ quest: result });
-  } catch (error: any) {
-    console.error("AI Quest Suggest Edit Error:", error);
-    if (isQuotaExceededError(error)) {
-      return res.status(429).json({
-        code: "QUOTA_EXCEEDED",
-        error: "API 할당량 초과(QUOTA_EXCEEDED): AI 가이드의 하루 수련 에너지가 고갈되었습니다."
-      });
-    }
-    res.status(500).json({ error: error.message || "Failed to suggest quest edit" });
-  }
-});
-
-app.post("/api/coach/quote", async (req, res) => {
-  try {
-    const { heroTitle, goals, stats } = req.body;
-    const client = getAIClient();
-    
-    const prompt = `당신은 판타지 세계관의 대서사시를 기록하는 음유시인입니다.
-다음 용사의 정보와 목표를 바탕으로, 용사를 찬양하거나 수식하는 멋진 한 줄의 소개 문구를 작성해주세요.
-판타지적인 수식어나 비유를 적극적으로 사용하되, 용사가 설정한 현실적인 '목표', '연속 수련 일수', '현재 경험치'가 문구 속에 자연스럽게 스며들어 은유적으로 표현되어야 합니다.
-
-(예시)
-- "14일의 밤낮을 지새우며 코딩 테스트라는 거대한 마수를 베어낸 견습 용병"
-- "4200에 달하는 경험의 파편이 증명하듯, 매일 새벽 영단어의 룬을 해독하는 기사"
-- "조용하지만 확실하게, 5일간의 성전에서 승리하여 스스로의 한계를 넘는 개척자"
-
-반드시 한 줄의 완성된 문장으로 작성하며, 존댓말을 쓰지 말고 시적인 느낌을 주세요. 큰따옴표나 온점은 빼주세요.
-
-[용사 계급] ${heroTitle}
-[도전 중인 목표들]
-${goals && goals.length > 0 ? goals.map((g: any) => `- ${g.name}`).join("\n") : "정해진 목표 없이 끝없는 모험을 즐기는 중"}
-[수행 기록] 누적 경험치: ${stats.xp}XP, 연속 수련: ${stats.streak}일`;
-
-    const response = await client.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-      config: {
-        systemInstruction: "You are a bard from a fantasy world writing a single, poetic, epic line of description for a hero that implies their real-world goals and stats.",
-      }
-    });
-
-    res.json({ quote: response.text?.replace(/\n/g, '').replace(/"/g, '').trim() || "묵묵히 자신만의 길을 걷는 영웅" });
-  } catch (error: any) {
-    console.error("Quote generation error:", error);
-    if (isQuotaExceededError(error)) {
-      return res.status(429).json({
-        code: "QUOTA_EXCEEDED",
-        error: "API 할당량 초과(QUOTA_EXCEEDED): AI 가이드의 하루 수련 에너지가 고갈되었습니다."
-      });
-    }
-    res.status(500).json({ error: error.message });
-  }
-});
-
 // Vite Middleware for development, or static serving for production
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
@@ -533,7 +446,7 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
