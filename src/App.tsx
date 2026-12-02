@@ -263,7 +263,7 @@ const ITEMS: ItemDef[] = [
   { id: "aegis", emoji: "🛡️", name: "이지스의 방패", rarity: "legendary" },
   { id: "mjolnir", emoji: "🔨", name: "묠니르", rarity: "legendary" },
   { id: "gungnir", emoji: "🏹", name: "궁니르", rarity: "legendary" },
-  { id: "triforce", emoji: "🔺", name: "트라이포스의 조각", rarity: "legendary" },
+  { id: "triforce", emoji: "🌰", name: "세계수의 황금 씨앗", rarity: "legendary" }, // id는 기존 저장 데이터 호환을 위해 유지
 ];
 // 드롭 확률: 완료 시 40% (올클리어는 100%), 희귀도는 가중 추첨
 const DROP_RATE = 0.4;
