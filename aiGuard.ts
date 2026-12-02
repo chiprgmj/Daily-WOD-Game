@@ -1,0 +1,181 @@
+// ─────────────────────────────────────────────
+// AI 호출 보호막
+// 1) 모델 순서: 앞 모델이 할당량 초과·오류면 다음 모델로 넘어감
+// 2) 사용자별 한도: 하루 한도 + 짧은 시간(창) 한도, 전체 하루 상한
+// 모든 값은 환경변수로 바꿀 수 있음 (.env.example 참고)
+// ─────────────────────────────────────────────
+import { GoogleGenAI } from "@google/genai";
+import fs from "fs";
+import path from "path";
+
+const num = (v: string | undefined, d: number) => (v !== undefined && v !== "" && !isNaN(Number(v)) ? Number(v) : d);
+
+export const MODEL_CHAIN = (process.env.AI_MODELS || "gemini-2.5-flash,gemini-2.5-flash-lite,gemma-3-27b-it")
+  .split(",").map((s) => s.trim()).filter(Boolean);
+
+export const LIMITS = {
+  user: {
+    daily: num(process.env.AI_USER_DAILY_LIMIT, 10),
+    window: num(process.env.AI_USER_WINDOW_LIMIT, 3),
+  },
+  guest: {
+    daily: num(process.env.AI_GUEST_DAILY_LIMIT, 4),
+    window: num(process.env.AI_GUEST_WINDOW_LIMIT, 2),
+  },
+  windowMinutes: num(process.env.AI_WINDOW_MINUTES, 10),
+  globalDaily: num(process.env.AI_GLOBAL_DAILY_LIMIT, 300), // 0이면 제한 없음
+};
+
+// ── 한도 기록 (서버 메모리. 서버가 재시작되면 초기화됨) ──
+const hits = new Map<string, number[]>(); // key → 호출 시각 목록
+let globalDay = "";
+let globalCount = 0;
+
+/** 한국 시간 기준 날짜 */
+function kstDay(t = Date.now()): string {
+  return new Date(t + 9 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+export interface LimitResult {
+  ok: boolean;
+  scope?: "window" | "daily" | "global"; // 막힌 이유
+  retryAfterSec?: number;                // 다시 시도 가능한 시각까지 남은 초
+}
+
+/** 호출 가능 여부를 확인하고, 가능하면 기록까지 남김 */
+export function checkAndRecord(key: string, isGuest: boolean, now = Date.now()): LimitResult {
+  const lim = isGuest ? LIMITS.guest : LIMITS.user;
+  const day = kstDay(now);
+  if (globalDay !== day) { globalDay = day; globalCount = 0; }
+
+  const list = (hits.get(key) || []).filter((t) => kstDay(t) === day);
+  const windowMs = LIMITS.windowMinutes * 60 * 1000;
+  const inWindow = list.filter((t) => now - t < windowMs);
+  const nextKstMidnight = Date.parse(day + "T00:00:00+09:00") + 86400000;
+
+  if (LIMITS.globalDaily > 0 && globalCount >= LIMITS.globalDaily) {
+    return { ok: false, scope: "global", retryAfterSec: Math.ceil((nextKstMidnight - now) / 1000) };
+  }
+  if (list.length >= lim.daily) {
+    return { ok: false, scope: "daily", retryAfterSec: Math.ceil((nextKstMidnight - now) / 1000) };
+  }
+  if (inWindow.length >= lim.window) {
+    return { ok: false, scope: "window", retryAfterSec: Math.ceil((inWindow[0] + windowMs - now) / 1000) };
+  }
+  list.push(now);
+  hits.set(key, list);
+  globalCount++;
+  return { ok: true };
+}
+
+/** 실패한 호출은 한도에서 되돌려 줌 (모든 모델이 실패한 경우) */
+export function refund(key: string) {
+  const list = hits.get(key);
+  if (list && list.length) list.pop();
+  if (globalCount > 0) globalCount--;
+}
+
+// ── 사용자 식별: Firebase 로그인 토큰을 검증해 uid를 얻고, 없으면 IP로 구분 ──
+let webApiKey: string | null | undefined;
+function firebaseWebApiKey(): string | null {
+  if (webApiKey !== undefined) return webApiKey;
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(process.cwd(), "firebase-applet-config.json"), "utf8"));
+    webApiKey = cfg.apiKey || null;
+  } catch {
+    webApiKey = null;
+  }
+  return webApiKey;
+}
+
+const tokenCache = new Map<string, { uid: string; exp: number }>();
+
+export async function identify(authHeader: string | undefined, ip: string): Promise<{ key: string; isGuest: boolean }> {
+  const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : "";
+  const apiKey = firebaseWebApiKey();
+  if (token && apiKey) {
+    const cached = tokenCache.get(token);
+    if (cached && cached.exp > Date.now()) return { key: `u:${cached.uid}`, isGuest: false };
+    try {
+      const r = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ idToken: token }),
+      });
+      if (r.ok) {
+        const data = await r.json();
+        const uid = data?.users?.[0]?.localId;
+        if (uid) {
+          tokenCache.set(token, { uid, exp: Date.now() + 30 * 60 * 1000 });
+          return { key: `u:${uid}`, isGuest: false };
+        }
+      }
+    } catch (e) {
+      console.warn("[aiGuard] 토큰 확인 실패, IP 기준으로 제한합니다:", e);
+    }
+  }
+  return { key: `ip:${ip}`, isGuest: true };
+}
+
+// ── 모델 순서대로 호출 ──
+export function isQuotaError(error: any): boolean {
+  if (!error) return false;
+  const s = `${error.code ?? ""} ${error.status ?? ""} ${error.message ?? ""} ${JSON.stringify(error)}`.toLowerCase();
+  return /429|quota|exhausted|rate[_-]?limit/.test(s);
+}
+
+let client: GoogleGenAI | null = null;
+function getClient(): GoogleGenAI {
+  if (!client) {
+    if (!process.env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY environment variable is required.");
+    client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { headers: { "User-Agent": "aistudio-build" } } });
+  }
+  return client;
+}
+
+export class AllModelsFailedError extends Error {
+  constructor(public quota: boolean, public lastError: any) {
+    super(quota ? "모든 AI 모델의 할당량이 소진되었습니다." : "모든 AI 모델 호출이 실패했습니다.");
+  }
+}
+
+/**
+ * 프롬프트를 모델 순서대로 시도하고, parse가 성공한 첫 결과를 돌려줌.
+ * Gemma 계열은 시스템 지시·검색 도구를 지원하지 않아 프롬프트 앞에 합쳐서 보냄.
+ */
+// 할당량 초과가 난 모델은 잠시 건너뜀 (매번 막힌 모델부터 두드리는 낭비 방지)
+const MODEL_COOLDOWN_MS = num(process.env.AI_MODEL_COOLDOWN_MINUTES, 10) * 60 * 1000;
+const modelBlockedUntil = new Map<string, number>();
+
+export async function generateWithFallback<T>(
+  prompt: string,
+  system: string,
+  parse: (text: string) => T,
+): Promise<{ model: string; result: T }> {
+  let sawQuota = false;
+  let lastError: any = null;
+  const now = Date.now();
+  const available = MODEL_CHAIN.filter((m) => (modelBlockedUntil.get(m) || 0) <= now);
+  // 전부 쉬는 중이면 그래도 순서대로 한 번은 시도
+  for (const model of available.length > 0 ? available : MODEL_CHAIN) {
+    const isGemma = model.startsWith("gemma");
+    try {
+      const response = await getClient().models.generateContent({
+        model,
+        contents: isGemma ? `${system}\n\n${prompt}` : prompt,
+        config: isGemma ? {} : { systemInstruction: system, tools: [{ googleSearch: {} }] },
+      });
+      const text = response.text;
+      if (!text) throw new Error("Empty response");
+      return { model, result: parse(text) };
+    } catch (e: any) {
+      lastError = e;
+      if (isQuotaError(e)) {
+        sawQuota = true;
+        modelBlockedUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
+      }
+      console.warn(`[aiGuard] ${model} 실패 → 다음 모델 시도:`, e?.message || e);
+    }
+  }
+  throw new AllModelsFailedError(sawQuota, lastError);
+}

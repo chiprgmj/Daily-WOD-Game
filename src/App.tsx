@@ -1,21 +1,16 @@
 import { useState, useEffect, useRef } from "react";
+import {
+  type PoolGoal, buildDailyQuests, localCoachNote, needsNewPool, needsRefill, normalizePool,
+  mergePool, poolKeyOf, doneNamesOf, isActive,
+} from "./questPool";
 import { auth, db, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, setDoc, onSnapshot, User, deleteDoc } from "./firebase";
 
 // ─────────────────────────────────────────────
 // 데일리 퀘스트 WOD v2 — AI 코치가 큰 목표를 오늘의 퀘스트로 쪼개주는 앱
 // ─────────────────────────────────────────────
 
-interface Goal {
-  id: string;
-  name: string;
-  deadline: string | null;
-  note: string;
-  color: string;
-  stars?: number;
-  guideRequest?: string;
-  type?: "milestone" | "habit" | "auto";
-  status?: "active" | "completed" | "failed";
-}
+// 목표: 퀘스트 풀 관련 필드(pool, poolKey 등)는 questPool.ts의 PoolGoal 참고
+type Goal = PoolGoal;
 
 interface Quest {
   id: string;
@@ -26,6 +21,7 @@ interface Quest {
   reason: string;
   color: string;
   done: boolean;
+  poolId?: string; // 퀘스트 풀에서 꺼낸 경우 원본 항목 id
 }
 
 interface DayEntry {
@@ -1296,203 +1292,183 @@ export default function DailyQuestWOD() {
   }
 
   // ─────────────────────────────────────────────
-  // AI 코치: 목표·기한·최근 수행 기록을 보고 오늘의 WOD 설계
+  // 퀘스트 풀 요청: AI는 목표별 퀘스트 후보를 가끔 한 번에 만든다
+  // (여러 목표를 한 번의 호출로 묶어서 요청)
   // ─────────────────────────────────────────────
-  async function generateWOD(isRegen: boolean) {
-    if (generatingRef.current) return;
-    const activeGoals = goals.filter((g) => g.status !== "completed" && g.status !== "failed");
-    if (activeGoals.length === 0) return;
-    const today = todayKey();
-    if (!isRegen && days[today] && days[today].quests && days[today].quests.length > 0) {
-      return;
-    }
-    
-    generatingRef.current = true;
-    setGenerating(true);
+  const poolRequestRef = useRef<Promise<Goal[] | null> | null>(null);
+  const poolRetryAtRef = useRef<number>(0); // 한도에 걸렸을 때 다음 시도 가능 시각
+  // 같은 목표를 짧은 시간에 반복 요청하지 않도록 마지막 시도 기록 (목표 id → 내용 키·시각)
+  const poolAttemptRef = useRef<Record<string, { key: string; at: number }>>({});
+  const POOL_RETRY_MS = 30 * 60 * 1000;
 
-    try {
-      const avail = availToday();
+  async function requestPools(targets: Goal[], baseGoals: Goal[]): Promise<Goal[] | null> {
+    const now = Date.now();
+    targets = targets.filter((g) => {
+      const a = poolAttemptRef.current[g.id];
+      return !a || a.key !== poolKeyOf(g) || now - a.at > POOL_RETRY_MS;
+    });
+    if (targets.length === 0) return null;
+    if (now < poolRetryAtRef.current) return null;
+    if (poolRequestRef.current) return poolRequestRef.current;
+    for (const g of targets) poolAttemptRef.current[g.id] = { key: poolKeyOf(g), at: now };
 
-      // 기존에 완료한 퀘스트 보존 (재생성 시)
-      const doneQuests = isRegen ? (days[today]?.quests || []).filter((q) => q.done) : [];
-      const doneMinutes = doneQuests.reduce((s, q) => s + q.minutes, 0);
-      const actualAvail = Math.max(15, avail - doneMinutes); // 최소 15분은 할당
-
-      // 최근 7일 수행 기록 요약 (목표별로 어떤 퀘스트를 얼마나 했는지)
-      const historyLines: string[] = [];
-      for (let i = 1; i <= 7; i++) {
-        const k = todayKey(-i);
-        const dq = days[k]?.quests || [];
-        const done = dq.filter((q) => q.done);
-        if (done.length > 0) {
-          historyLines.push(`${i}일 전: ${done.map((q) => `[${goalNameOf(q.goalId)}] ${q.name}(${q.minutes}분)`).join(", ")}`);
-        }
-      }
-
-      // 용사 상태 요약: 코칭 톤·휴식 권장 판단의 근거
-      const lv = levelInfo(xp);
-      let done7 = 0, total7 = 0, recent3Min = 0;
-      for (let i = 1; i <= 7; i++) {
-        const dq = days[todayKey(-i)]?.quests || [];
-        done7 += dq.filter((q) => q.done).length;
-        total7 += dq.length;
-        if (i <= 3) recent3Min += dq.filter((q) => q.done).reduce((s, q) => s + q.minutes, 0);
-      }
-      const doneRate7 = total7 > 0 ? `${Math.round((done7 / total7) * 100)}% (${done7}/${total7})` : "기록 없음";
-
-      // 연속 수행일수 계산
-      let stk = 0;
-      for (let i = 1; i <= 365; i++) {
-        const dq = days[todayKey(-i)]?.quests || [];
-        if (dq.some((q) => q.done)) stk++;
-        else break;
-      }
-
-      const goalsSummary = activeGoals.map((g) => ({
-        id: g.id,
-        name: g.name,
-        deadline: g.deadline,
-        spent: totalMinutesOf(g.id),
-        note: g.note,
-        stars: g.stars || 1,
-        guideRequest: g.guideRequest || "",
-        type: g.type || "auto",
-      }));
-
+    const run = (async (): Promise<Goal[] | null> => {
       try {
+        const lv = levelInfo(xp);
         const idToken = user ? await user.getIdToken() : "";
-        const response = await fetch("/api/coach/generate", {
+        const response = await fetch("/api/coach/pool", {
           method: "POST",
-          headers: { 
+          headers: {
             "Content-Type": "application/json",
-            ...(idToken ? { "Authorization": `Bearer ${idToken}` } : {})
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
           },
           body: JSON.stringify({
-            userId: user?.uid || null,
-            todayDate: today,
-            isRegen,
-            goals: goalsSummary,
-            historyLines,
-            userState: {
-              level: lv.level,
-              title: lv.title,
-              xp: xp,
-              streak: stk,
-              doneRate7,
-              recent3Min
-            },
-            avail: actualAvail,
+            userState: { level: lv.level, title: lv.title, streak },
+            goals: targets.map((g) => ({
+              id: g.id, name: g.name, deadline: g.deadline, note: g.note, stars: g.stars || 1,
+              guideRequest: g.guideRequest || "", type: g.type || "auto", spent: totalMinutesOf(g.id),
+              // 새 풀이 아니라 보충이면 지금까지 끝낸 단계를 알려 줘서 이어서 설계하게 함
+              doneNames: needsNewPool(g) ? [] : doneNamesOf(g, days),
+            })),
           }),
         });
 
         if (!response.ok) {
-          let isQuota = response.status === 429;
-          let isAlreadyExists = response.status === 409;
-          let errMsg = "WOD generation request failed";
-          try {
-            const errData = await response.json();
-            if (errData?.code === "QUOTA_EXCEEDED") {
-              isQuota = true;
-            }
-            if (errData?.code === "ALREADY_EXISTS") {
-              isAlreadyExists = true;
-            }
-            if (errData?.error) {
-              errMsg = errData.error;
-            }
-          } catch (_) {}
-          
-          const errObj: any = new Error(errMsg);
-          if (isQuota) {
-            errObj.code = "QUOTA_EXCEEDED";
+          const err = await response.json().catch(() => ({}));
+          if (response.status === 429) {
+            // 한도·할당량 초과: 정해진 시간(없으면 30분)까지 다시 부르지 않음
+            const wait = Number(err?.retryAfterSec) || 30 * 60;
+            poolRetryAtRef.current = Date.now() + wait * 1000;
           }
-          if (isAlreadyExists) {
-            errObj.code = "ALREADY_EXISTS";
-          }
-          throw errObj;
+          const e: any = new Error(err?.error || "Pool request failed");
+          e.code = err?.code;
+          throw e;
         }
 
-        const parsed = await response.json();
-
-        const quests: Quest[] = (parsed.quests || []).slice(0, 6).map((q: any) => {
-          const goal = goals.find((g) => g.id === q.goal_id) || goals[0];
-          const nid = uid();
-          return {
-            id: nid,
-            goalId: goal.id,
-            name: String(q.name || "수련"),
-            minutes: Math.max(10, Math.min(90, Number(q.minutes) || 30)),
-            action: ACTIONS[q.action] ? q.action : actionOf(nid),
-            reason: q.reason || "",
-            color: goal.color,
-            done: false,
-          };
+        const data = await response.json();
+        const today = todayKey();
+        // 목표 id로 짝을 맞추고, AI가 id를 틀리게 적었으면 요청한 순서대로 맞춤
+        const pools: any[] = Array.isArray(data.pools) ? data.pools : [];
+        const byId: Record<string, any> = {};
+        for (const p of pools) if (p?.goal_id && targets.some((g) => g.id === p.goal_id)) byId[p.goal_id] = p;
+        pools.filter((p) => !byId[p?.goal_id]).forEach((p, i) => {
+          const g = targets.filter((t) => !byId[t.id])[i];
+          if (g && p) byId[g.id] = p;
         });
 
-        if (quests.length === 0) {
-          throw new Error("Empty response");
-        }
-
-        setDays((d) => {
-          const prevRegen = d[today]?.regenCount || 0;
+        // 요청한 목표만, 그 사이 내용이 바뀌지 않았을 때만 반영
+        const sentKeys = Object.fromEntries(targets.map((g) => [g.id, poolKeyOf(g)]));
+        const apply = (gs: Goal[]): Goal[] => gs.map((g) => {
+          const p = byId[g.id];
+          if (!p || sentKeys[g.id] !== poolKeyOf(g)) return g;
+          const fresh = normalizePool(p.quests);
+          if (fresh.length === 0) return g;
           return {
-            ...d,
-            [today]: {
-              quests: isRegen ? [...doneQuests, ...quests] : quests,
-              coachNote: parsed.coach_note || "",
-              bonus: d[today]?.bonus || false,
-              freeAdds: d[today]?.freeAdds || 0,
-              regenCount: isRegen ? prevRegen + 1 : prevRegen,
-            }
+            ...g,
+            pool: mergePool(g, fresh, days),
+            poolKey: poolKeyOf(g),
+            poolPattern: p.pattern === "milestone" || p.pattern === "habit" ? p.pattern : g.poolPattern,
+            poolCreatedAt: today,
           };
         });
-        if (isRegen) {
-          showToast("가이드가 퀘스트 보드를 다시 짰다 📋");
-        }
+        setGoals((gs) => apply(gs));
+        return apply(baseGoals);
       } catch (e: any) {
-        if (e?.code === "ALREADY_EXISTS") {
-          console.log("WOD already exists in Firestore, skipping generation and fallback.");
-          return;
-        }
-        console.warn("AI Generation Error, falling back to local auto distribution:", e);
-        const isQuota = e?.code === "QUOTA_EXCEEDED";
-
-        // API 실패 시 대비책: 기한 임박 순으로 시간을 단순 배분
-        const sorted = [...goals].sort((a, b) => (dday(a.deadline) ?? 9999) - (dday(b.deadline) ?? 9999));
-        const per = Math.max(20, Math.floor(actualAvail / Math.max(1, sorted.length)));
-        const fallbackActs = ["battle", "mine", "build", "study"];
-        const quests: Quest[] = sorted.slice(0, 4).map((g, i) => ({
-          id: uid(),
-          goalId: g.id,
-          name: `「${g.name}」 집중 수련`,
-          minutes: per,
-          action: fallbackActs[i % fallbackActs.length],
-          reason: "가이드와 연결이 닿지 않아 기본 배분으로 짰다, 용사여.",
-          color: g.color,
-          done: false,
-        }));
-        setDays((d) => {
-          const prevRegen = d[today]?.regenCount || 0;
-          return {
-            ...d,
-            [today]: {
-              quests: isRegen ? [...doneQuests, ...quests] : quests,
-              coachNote: isQuota 
-                ? "가이드의 수련 에너지가 소진되어 모닥불 곁에 임시 수련 보드를 준비했소." 
-                : "길드가 다소 혼잡하여 가이드와의 서신 연결이 원활하지 못해 임시 WOD를 발급했소.",
-              bonus: d[today]?.bonus || false,
-              freeAdds: d[today]?.freeAdds || 0,
-              regenCount: isRegen ? prevRegen + 1 : prevRegen,
-            }
-          };
-        });
-
-        if (isQuota) {
-          setQuotaExceededModalOpen(true);
-        } else {
-          showToast("가이드 연결에 실패해 기본 WOD로 배분했다");
-        }
+        console.warn("퀘스트 풀 요청 실패, 기존 풀·기본 교본으로 진행:", e);
+        if (e?.code === "QUOTA_EXCEEDED") setQuotaExceededModalOpen(true);
+        return null;
+      } finally {
+        poolRequestRef.current = null;
       }
+    })();
+    poolRequestRef.current = run;
+    return run;
+  }
+
+  // 목표가 추가·수정되거나 풀이 바닥나면 뒤에서 조용히 풀을 채움 (몰아서 1회 호출)
+  useEffect(() => {
+    if (!loaded || isFetchingCloud) return;
+    const today = todayKey();
+    const targets = goals.filter((g) => isActive(g) && (needsNewPool(g) || needsRefill(g, days, today)));
+    if (targets.length === 0) return;
+    const t = setTimeout(() => { requestPools(targets, goals); }, 3000);
+    return () => clearTimeout(t);
+  }, [loaded, isFetchingCloud, goals, days]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ─────────────────────────────────────────────
+  // 오늘의 WOD 설계: 풀에서 골라 앱 안에서 바로 만든다 (AI 호출 없음)
+  // 풀이 없는 목표만 먼저 AI에 요청하고, 실패하면 기본 훈련 교본으로 대체
+  // ─────────────────────────────────────────────
+  async function generateWOD(isRegen: boolean) {
+    if (generatingRef.current) return;
+    let workingGoals = goals.filter(isActive);
+    if (workingGoals.length === 0) return;
+    const today = todayKey();
+    if (!isRegen && days[today] && days[today].quests && days[today].quests.length > 0) {
+      return;
+    }
+
+    generatingRef.current = true;
+    setGenerating(true);
+
+    try {
+      // 풀이 아예 없는 목표가 있으면 먼저 받아 옴 (실패해도 진행)
+      const missing = workingGoals.filter(needsNewPool);
+      if (missing.length > 0) {
+        const updated = await requestPools(missing, goals);
+        if (updated) workingGoals = updated.filter(isActive);
+      }
+
+      const avail = availToday();
+      // 재설계 시 이미 완료한 퀘스트는 보존
+      const prevQuests = isRegen ? (days[today]?.quests || []) : [];
+      const doneQuests = prevQuests.filter((q) => q.done);
+      const doneMinutes = doneQuests.reduce((s, q) => s + q.minutes, 0);
+      const actualAvail = Math.max(15, avail - doneMinutes);
+
+      // 과부하 판단: 최근 3일 집중 시간이 많거나 연속 6일 이상이면 휴식 퀘스트 포함
+      let recent3Min = 0;
+      for (let i = 1; i <= 3; i++) {
+        recent3Min += (days[todayKey(-i)]?.quests || []).filter((q) => q.done).reduce((s, q) => s + q.minutes, 0);
+      }
+      let stk = 0;
+      for (let i = 1; i <= 365; i++) {
+        if ((days[todayKey(-i)]?.quests || []).some((q) => q.done)) stk++;
+        else break;
+      }
+      const restMode = recent3Min >= Math.round(avail * 2.2) || stk >= 6;
+
+      const seed = Date.now() % 100000;
+      const { quests, usedTemplate } = buildDailyQuests({
+        goals: workingGoals,
+        days,
+        today,
+        avail: actualAvail,
+        excludePoolIds: prevQuests.filter((q) => !q.done && q.poolId).map((q) => q.poolId as string),
+        restMode: restMode && !doneQuests.some((q) => q.action === "rest"),
+        ddayOf: dday,
+        shuffleSeed: seed,
+      });
+      if (quests.length === 0) return;
+
+      const coachNote = usedTemplate
+        ? "가이드가 원정 중이라 기본 훈련 교본으로 보드를 짰소. 가이드가 돌아오면 맞춤 퀘스트로 채워 두겠네."
+        : localCoachNote({ goals: workingGoals, restMode, streak: stk, seed, ddayOf: dday });
+
+      setDays((d) => {
+        const prevRegen = d[today]?.regenCount || 0;
+        return {
+          ...d,
+          [today]: {
+            quests: isRegen ? [...doneQuests, ...quests] : quests,
+            coachNote,
+            bonus: d[today]?.bonus || false,
+            freeAdds: d[today]?.freeAdds || 0,
+            regenCount: isRegen ? prevRegen + 1 : prevRegen,
+          },
+        };
+      });
+      if (isRegen) showToast("가이드가 퀘스트 보드를 다시 짰다 📋");
     } finally {
       generatingRef.current = false;
       setGenerating(false);
@@ -1638,117 +1614,6 @@ export default function DailyQuestWOD() {
 
   // ── 퀘스트 수정/추가/삭제 (포인트 소모) ──
   
-  async function addAiQuest() {
-    if (generatingRef.current) return;
-    const activeGoals = goals.filter((g) => g.status !== "completed" && g.status !== "failed");
-    if (activeGoals.length === 0) {
-      showToast("먼저 수립된 활성 목표가 있어야 합니다.");
-      return;
-    }
-    
-    let usedFree = false;
-    if (todayEntry?.freeAdds && todayEntry.freeAdds > 0) {
-      usedFree = true;
-    } else {
-      if (!spend(COST.ADD, "AI 추천 퀘스트 추가")) return;
-    }
-
-    generatingRef.current = true;
-    setGenerating(true);
-
-    try {
-      // 통계 요약
-      const goalsSummary = activeGoals.map(g => {
-        const matchingQuests = Object.values(days).flatMap((d: any) => d.quests || []).filter(q => q.goalId === g.id);
-        const spent = matchingQuests.filter(q => q.done).reduce((s, q) => s + q.minutes, 0);
-        return { ...g, spent };
-      });
-
-      const historyLines = Object.entries(days)
-        .sort((a, b) => b[0].localeCompare(a[0]))
-        .slice(0, 7)
-        .map(([date, d]: [string, any]) => {
-          const dqs = d.quests || [];
-          if (dqs.length === 0) return null;
-          const doneC = dqs.filter(q => q.done).length;
-          return `[${date}] ${doneC}/${dqs.length} 완료 | ${dqs.map((q: any) => `${q.name}(${q.done ? 'O' : 'X'})`).join(', ')}`;
-        })
-        .filter(Boolean);
-
-      const lv = levelInfo(xp);
-
-      const response = await fetch("/api/coach/addQuest", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          goals: goalsSummary,
-          targetGoalId: addGoalId || "",
-          historyLines,
-          targetMinutes: Number(addMin) || 30,
-          userState: {
-            level: lv.level,
-            title: lv.title,
-            streak
-          }
-        }),
-      });
-
-      if (!response.ok) {
-        let isQuota = response.status === 429;
-        try {
-          const errData = await response.json();
-          if (errData?.code === "QUOTA_EXCEEDED") {
-            isQuota = true;
-          }
-        } catch (_) {}
-        const errObj: any = new Error("Failed to generate quest");
-        if (isQuota) {
-          errObj.code = "QUOTA_EXCEEDED";
-        }
-        throw errObj;
-      }
-
-      const data = await response.json();
-      const q = data.quest;
-      
-      const targetGoal = goals.find(g => g.id === q.goalId) || goals[0];
-
-      setDays((d) => {
-        const currentDay = d[today] || { quests: [], coachNote: "", bonus: false, freeAdds: 0 };
-        return {
-          ...d,
-          [today]: {
-            ...currentDay,
-            freeAdds: usedFree ? Math.max(0, (currentDay.freeAdds || 0) - 1) : currentDay.freeAdds,
-            quests: [...(currentDay.quests || []), {
-              id: uid(), goalId: targetGoal.id, name: q.name || "알 수 없는 임무", minutes: q.minutes || 30,
-              reason: q.reason || "길드의 추천 임무입니다.", color: targetGoal.color || C.sub, done: false,
-              action: q.action || "study"
-            }],
-          },
-        };
-      });
-      
-      setAddName("");
-      setShowAdd(false);
-      showToast(`가이드 추천 퀘스트가 추가되었습니다!\n"${q.name}"`);
-    } catch (err: any) {
-      console.warn(err);
-      if (!usedFree) {
-        setPoints((p) => p + COST.ADD); // 환불
-        addPointLog(COST.ADD, "추천 실패로 인한 환불");
-      }
-      if (err?.code === "QUOTA_EXCEEDED") {
-        setQuotaExceededModalOpen(true);
-      } else {
-        showToast("퀘스트 추천에 실패했습니다.");
-      }
-    } finally {
-      generatingRef.current = false;
-      setGenerating(false);
-    }
-  }
-
   function addQuest() {
     const name = addName.trim();
     if (!addGoalId) {
@@ -2583,7 +2448,7 @@ export default function DailyQuestWOD() {
                               {goals.filter(g => g.status !== "completed" && g.status !== "failed").map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
                             </select>
                           </div>
-                          <input value={addName} onChange={(e) => setAddName(e.target.value)} placeholder="수기로 추가하려면 직접 입력하세요 (선택)"
+                          <input value={addName} onChange={(e) => setAddName(e.target.value)} placeholder="추가할 퀘스트 이름을 입력하세요"
                             className="w-full px-3 py-2 rounded-lg text-sm mb-2 bg-[#0C0F16] text-[#EDEAE0] border border-[#2E3650]" />
                           <div className="flex items-center gap-2">
                             <div className="text-xs text-[#8B93A7] whitespace-nowrap">예상 소요 시간 :</div>
@@ -2602,10 +2467,7 @@ export default function DailyQuestWOD() {
                           </div>
                           <div className="flex gap-2 mt-4">
                             <button onClick={addQuest} className="flex-1 py-2 rounded-lg text-xs font-bold bg-[#6FA8DC] text-[#0A1420] hover:opacity-80">
-                              수기로 추가 ({(todayEntry?.freeAdds || 0) > 0 ? '0P' : `-${COST.ADD}P`})
-                            </button>
-                            <button onClick={addAiQuest} className="flex-1 py-2 rounded-lg text-xs font-bold bg-[#E8B44C] text-[#0A1420] hover:opacity-80">
-                              가이드 추천 추가 ({(todayEntry?.freeAdds || 0) > 0 ? '0P' : `-${COST.ADD}P`})
+                              퀘스트 추가 ({(todayEntry?.freeAdds || 0) > 0 ? '0P' : `-${COST.ADD}P`})
                             </button>
                             <button onClick={() => setShowAdd(false)} className="px-3 py-2 rounded-lg text-xs text-[#8B93A7] border border-[#2E3650] hover:bg-[#1C2130]">
                               취소
@@ -4438,10 +4300,10 @@ export default function DailyQuestWOD() {
                   오늘 길드 가이드가 너무 많은 용사들의 모험을 안내하느라 <strong>수련 마나(API 할당량)</strong>를 모두 소진하고 깊은 잠에 빠졌소! 😴
                 </p>
                 <p className="text-[#8B93A7]">
-                  가이드가 마력을 회복할 때까지는 AI 조언이나 신규 WOD 설계 요청이 불가능하다네. 
+                  가이드가 마력을 회복할 때까지는 새 목표의 맞춤 퀘스트 설계가 잠시 멈춘다네. 
                 </p>
                 <div className="p-3 bg-[#E07A6B]/10 rounded-lg border border-[#E07A6B]/20 text-[#E07A6B] font-semibold text-center">
-                  💡 대신 용사를 위해 임시 WOD(수련 보드)를 배분해 드렸으니, 수련을 쉬지 말고 이어가시게!
+                  💡 이미 준비해 둔 퀘스트와 기본 훈련 교본으로 오늘의 WOD는 계속 나오니, 수련을 쉬지 말고 이어가시게!
                 </div>
               </div>
             </div>
