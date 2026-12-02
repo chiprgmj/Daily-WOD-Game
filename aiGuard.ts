@@ -10,7 +10,8 @@ import path from "path";
 
 const num = (v: string | undefined, d: number) => (v !== undefined && v !== "" && !isNaN(Number(v)) ? Number(v) : d);
 
-export const MODEL_CHAIN = (process.env.AI_MODELS || "gemini-2.5-flash,gemini-2.5-flash-lite,gemma-3-27b-it")
+// 선호 순서. 실제로는 이 API 키로 쓸 수 있는 모델만 골라서 사용 (effectiveChain 참고)
+export const MODEL_CHAIN = (process.env.AI_MODELS || "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash")
   .split(",").map((s) => s.trim()).filter(Boolean);
 
 export const LIMITS = {
@@ -149,9 +150,41 @@ export class AllModelsFailedError extends Error {
  * 프롬프트를 모델 순서대로 시도하고, parse가 성공한 첫 결과를 돌려줌.
  * Gemma 계열은 시스템 지시·검색 도구를 지원하지 않아 프롬프트 앞에 합쳐서 보냄.
  */
-// 할당량 초과가 난 모델은 잠시 건너뜀 (매번 막힌 모델부터 두드리는 낭비 방지)
+// 할당량 초과가 난 모델은 잠시, 없는 모델(404)은 하루 동안 건너뜀
 const MODEL_COOLDOWN_MS = num(process.env.AI_MODEL_COOLDOWN_MINUTES, 10) * 60 * 1000;
+const MODEL_MISSING_MS = 24 * 60 * 60 * 1000;
 const modelBlockedUntil = new Map<string, number>();
+
+// ── 이 키로 쓸 수 있는 모델 목록 (6시간마다 갱신) ──
+let modelListCache: { at: number; names: string[] } | null = null;
+
+/** 글 생성이 가능한 모델 이름 목록 (조회 실패 시 null) */
+export async function availableModels(): Promise<string[] | null> {
+  if (modelListCache && Date.now() - modelListCache.at < 6 * 3600 * 1000) return modelListCache.names;
+  try {
+    const names: string[] = [];
+    const pager = await getClient().models.list({ config: { pageSize: 100 } });
+    for await (const m of pager) {
+      const actions = m.supportedActions || [];
+      if (m.name && (actions.length === 0 || actions.includes("generateContent"))) names.push(m.name.replace(/^models\//, ""));
+    }
+    modelListCache = { at: Date.now(), names };
+    return names;
+  } catch (e: any) {
+    console.warn("[aiGuard] 모델 목록 조회 실패, 설정된 순서 그대로 사용:", e?.message || e);
+    return null;
+  }
+}
+
+/** 실제로 시도할 모델 순서: 선호 순서 중 쓸 수 있는 것 + 비상용으로 다른 텍스트 Flash 모델 */
+export async function effectiveChain(): Promise<string[]> {
+  const avail = await availableModels();
+  if (!avail) return MODEL_CHAIN;
+  const preferred = MODEL_CHAIN.filter((m) => avail.includes(m));
+  const extra = avail.filter((m) => /flash/.test(m) && !/image|tts|audio|live|embed|preview|exp/.test(m) && !preferred.includes(m));
+  const chain = [...preferred, ...extra.slice(0, 2)];
+  return chain.length > 0 ? chain : MODEL_CHAIN;
+}
 
 export async function generateWithFallback<T>(
   prompt: string,
@@ -162,9 +195,10 @@ export async function generateWithFallback<T>(
   let lastError: any = null;
   const attempts: Attempt[] = [];
   const now = Date.now();
-  const available = MODEL_CHAIN.filter((m) => (modelBlockedUntil.get(m) || 0) <= now);
+  const chain = await effectiveChain();
+  const available = chain.filter((m) => (modelBlockedUntil.get(m) || 0) <= now);
   // 전부 쉬는 중이면 그래도 순서대로 한 번은 시도
-  for (const model of available.length > 0 ? available : MODEL_CHAIN) {
+  for (const model of available.length > 0 ? available : chain) {
     const isGemma = model.startsWith("gemma");
     try {
       const response = await getClient().models.generateContent({
@@ -187,6 +221,8 @@ export async function generateWithFallback<T>(
       if (quota) {
         sawQuota = true;
         modelBlockedUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
+      } else if (Number(e?.status) === 404) {
+        modelBlockedUntil.set(model, Date.now() + MODEL_MISSING_MS); // 없는 모델은 하루 동안 시도 안 함
       }
       console.warn(`[aiGuard] ${model} 실패 → 다음 모델 시도:`, e?.message || e);
     }

@@ -3,7 +3,7 @@ import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { poolCounts, dedupeQuests } from "./poolQuality";
-import { generateWithFallback, checkAndRecord, refund, identify, AllModelsFailedError, MODEL_CHAIN, LIMITS } from "./aiGuard";
+import { generateWithFallback, checkAndRecord, refund, identify, AllModelsFailedError, MODEL_CHAIN, LIMITS, effectiveChain, availableModels } from "./aiGuard";
 
 
 const app = express();
@@ -281,9 +281,10 @@ ${goalLines}
   }
 });
 
-// 현재 설정 확인용 (민감 정보 없음)
-app.get("/api/coach/limits", (_req, res) => {
-  res.json({ models: MODEL_CHAIN, limits: LIMITS });
+// 현재 설정 확인용 (민감 정보 없음): 선호 순서, 실제 사용 순서, 이 키로 쓸 수 있는 모델, 한도
+app.get("/api/coach/limits", async (_req, res) => {
+  const [chain, available] = await Promise.all([effectiveChain(), availableModels()]);
+  res.json({ preferred: MODEL_CHAIN, chain, available, limits: LIMITS });
 });
 
 // Vite Middleware for development, or static serving for production
