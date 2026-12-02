@@ -30,6 +30,7 @@ export interface PoolGoal {
   poolKey?: string;        // 풀을 만들 때의 목표 내용 요약 (내용이 바뀌면 새 풀 필요)
   poolPattern?: Pattern;   // 'auto' 목표에 대해 AI가 판단한 패턴
   poolCreatedAt?: string;  // YYYY-MM-DD
+  poolRejected?: string[]; // 사용자가 삭제하거나 재설계로 버린 풀 항목 id (다시 내보내지 않음)
 }
 
 export interface PoolDayQuest {
@@ -49,8 +50,11 @@ export type DaysMap = Record<string, { quests?: PoolDayQuest[] } | undefined>;
 export const ACTION_KEYS = ["battle", "mine", "build", "study", "train", "rest"];
 
 // 풀 보충 기준
-export const MILESTONE_REFILL_BELOW = 5;   // 남은 미완료 단계가 이보다 적으면 보충
-export const HABIT_REFRESH_DAYS = 21;      // 습관형 풀은 이 기간이 지나면 새로 받음
+export const MILESTONE_REFILL_BELOW = 5;   // 마일스톤: 남은(미완료·안 버린) 단계가 이보다 적으면 보충
+export const HABIT_ROTATIONS = 2;          // 습관형: 항목들이 평균 이 횟수만큼 배정되면 보충 (소비 속도에 자동 적응)
+export const HABIT_LIVE_MIN = 6;           // 습관형: 버리지 않은 항목이 이보다 적으면 일찍 보충
+export const POOL_MAX_AGE_DAYS = 30;       // 안전장치: 거의 안 써도 이 기간이 지나면 새로 받음
+// 한 번 호출로 받는 풀 크기는 서버의 poolQuality.ts에서 정함 (습관형 12, 마일스톤형 15)
 
 const clampMin = (m: number) => Math.max(10, Math.min(90, Math.round(Number(m) || 30)));
 const uid = (): string => Math.random().toString(36).slice(2, 9);
@@ -95,21 +99,50 @@ export function needsNewPool(g: PoolGoal): boolean {
   return !g.pool || g.pool.length === 0 || g.poolKey !== poolKeyOf(g);
 }
 
+/** 버리지 않은 풀 항목 */
+export function livePool(g: PoolGoal): PoolQuest[] {
+  const rejected = new Set(g.poolRejected || []);
+  return (g.pool || []).filter((p) => !rejected.has(p.id));
+}
+
+/** 풀 항목별 배정 횟수 */
+function assignCounts(days: DaysMap): Record<string, number> {
+  const c: Record<string, number> = {};
+  for (const d of Object.values(days)) for (const q of d?.quests || []) if (q.poolId) c[q.poolId] = (c[q.poolId] || 0) + 1;
+  return c;
+}
+
 /** 풀은 쓸 수 있지만 곧 바닥나서 보충이 필요한가 */
 export function needsRefill(g: PoolGoal, days: DaysMap, today: string): boolean {
   if (needsNewPool(g)) return false;
+  if (g.poolCreatedAt && daysBetween(g.poolCreatedAt, today) >= POOL_MAX_AGE_DAYS) return true;
+  const live = livePool(g);
   if (patternOf(g) === "milestone") {
     const { done } = poolUsage(days);
-    const remaining = (g.pool || []).filter((p) => !done.has(p.id)).length;
-    return remaining < MILESTONE_REFILL_BELOW;
+    return live.filter((p) => !done.has(p.id)).length < MILESTONE_REFILL_BELOW;
   }
-  return !!g.poolCreatedAt && daysBetween(g.poolCreatedAt, today) >= HABIT_REFRESH_DAYS;
+  if (live.length < HABIT_LIVE_MIN) return true;
+  const counts = assignCounts(days);
+  const assigned = live.reduce((s, p) => s + (counts[p.id] || 0), 0);
+  return assigned / live.length >= HABIT_ROTATIONS;
 }
 
 /** 이 목표에서 지금까지 완료한 풀 퀘스트 이름 (보충 시 다음 단계를 이어가기 위한 맥락) */
 export function doneNamesOf(g: PoolGoal, days: DaysMap, limit = 15): string[] {
   const { done } = poolUsage(days);
   return (g.pool || []).filter((p) => done.has(p.id)).map((p) => p.name).slice(-limit);
+}
+
+/** 보충할 때 AI에 전할 취향: 자주 완료한 것 / 버린 것 */
+export function preferenceOf(g: PoolGoal, days: DaysMap, limit = 6): { liked: string[]; rejected: string[] } {
+  const doneCount: Record<string, number> = {};
+  for (const d of Object.values(days)) for (const q of d?.quests || []) if (q.poolId && q.done) doneCount[q.poolId] = (doneCount[q.poolId] || 0) + 1;
+  const pool = g.pool || [];
+  const liked = pool.filter((p) => (doneCount[p.id] || 0) >= 2)
+    .sort((a, b) => (doneCount[b.id] || 0) - (doneCount[a.id] || 0)).slice(0, limit).map((p) => p.name);
+  const rej = new Set(g.poolRejected || []);
+  const rejected = pool.filter((p) => rej.has(p.id)).slice(-limit).map((p) => p.name);
+  return { liked, rejected };
 }
 
 /** AI 응답을 풀 항목으로 정리 */
@@ -130,6 +163,7 @@ export function normalizePool(raw: any[]): PoolQuest[] {
 export function mergePool(g: PoolGoal, fresh: PoolQuest[], days: DaysMap): PoolQuest[] {
   if (needsNewPool(g) || patternOf(g) === "habit") return fresh;
   const { done } = poolUsage(days);
+  // 완료한 단계만 기록으로 남기고, 남아 있던 미완료 단계는 새 설계로 교체
   const kept = (g.pool || []).filter((p) => done.has(p.id));
   const base = kept.reduce((m, p) => Math.max(m, p.stage), 0);
   return [...kept, ...fresh.map((p, i) => ({ ...p, stage: base + i + 1 }))];
@@ -203,7 +237,7 @@ export function buildDailyQuests(o: BuildOptions): BuildResult {
   // 목표별 후보를 우선순위대로 정렬
   const queues: Record<string, PoolQuest[]> = {};
   for (const g of active) {
-    let cands = needsNewPool(g) ? [] : [...(g.pool || [])];
+    let cands = needsNewPool(g) ? [] : livePool(g);
     if (patternOf(g) === "milestone") {
       // 아직 완료하지 않은 단계를 순서대로. 다 끝났으면 마지막 몇 단계를 복습용으로 재사용
       let open = cands.filter((p) => !done.has(p.id)).sort((a, b) => a.stage - b.stage);

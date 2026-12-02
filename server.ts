@@ -2,6 +2,7 @@ import "dotenv/config"; // 다른 모듈이 환경변수를 읽기 전에 가장
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
+import { poolCounts, dedupeQuests } from "./poolQuality";
 import { generateWithFallback, checkAndRecord, refund, identify, AllModelsFailedError, MODEL_CHAIN, LIMITS } from "./aiGuard";
 
 
@@ -177,18 +178,24 @@ app.post("/api/coach/pool", async (req, res) => {
     });
   }
 
-  // 한 번에 너무 많이 만들지 않도록 목표 수에 맞춰 개수 조절 (총 60개 안팎)
-  const perGoal = Math.max(10, Math.min(24, Math.floor(60 / goals.length)));
+  // 품질을 지킬 수 있는 크기로 목표별 개수 결정 (습관형 12, 마일스톤형 15, 호출당 총 45개 이하)
+  const targetGoals = goals.slice(0, 8);
+  const counts = poolCounts(targetGoals);
+  const list = (arr: any) => (Array.isArray(arr) ? arr.filter(Boolean).map(String).slice(0, 15) : []);
 
-  const goalLines = goals.slice(0, 8).map((g: any) => {
-    const done = Array.isArray(g.doneNames) && g.doneNames.length > 0
-      ? `\n    · 이미 완료한 퀘스트(이 다음 단계부터 이어서 설계): ${g.doneNames.join(" / ")}` : "";
-    return `- id:"${g.id}" 목표:"${g.name}" 기한:${g.deadline || "없음"} 중요도(별):${g.stars || 1}개 / 수련 패턴:${g.type || "auto"} / 누적 ${g.spent || 0}분 수행${g.note ? ` / 현재 상태(메모): ${g.note}` : ""}${g.guideRequest ? ` / 가이드에게 전하는 상세 요청사항: ${g.guideRequest}` : ""}${done}`;
+  const goalLines = targetGoals.map((g: any, i: number) => {
+    const done = list(g.doneNames).length > 0
+      ? `\n    · 이미 완료한 퀘스트(이 다음 단계부터 이어서 설계): ${list(g.doneNames).join(" / ")}` : "";
+    const liked = list(g.liked).length > 0
+      ? `\n    · 용사가 즐겨 완료한 퀘스트(이런 결을 살릴 것): ${list(g.liked).join(" / ")}` : "";
+    const rejected = list(g.rejected).length > 0
+      ? `\n    · 용사가 버린 퀘스트(이런 종류는 피할 것): ${list(g.rejected).join(" / ")}` : "";
+    return `- id:"${g.id}" 목표:"${g.name}" → 퀘스트 ${counts[i]}개 / 기한:${g.deadline || "없음"} 중요도(별):${g.stars || 1}개 / 수련 패턴:${g.type || "auto"} / 누적 ${g.spent || 0}분 수행${g.note ? ` / 현재 상태(메모): ${g.note}` : ""}${g.guideRequest ? ` / 가이드에게 전하는 상세 요청사항: ${g.guideRequest}` : ""}${done}${liked}${rejected}`;
   }).join("\n");
 
   const system = "You are a professional, helpful, and retro-game-styled NPC AI coach named Guild Guide. Respond only with the requested JSON.";
   const prompt = `너는 16비트 레트로 게임에 나오는 현명하고 다정한 길드 가이드다. 사용자를 '용사'로 부르고, 게임 속 NPC처럼 따뜻하지만 필요할 땐 단호한 말투를 쓴다.
-아래 각 목표마다 앞으로 여러 날에 걸쳐 하루에 몇 개씩 꺼내 쓸 "퀘스트 후보 목록(풀)"을 목표당 ${perGoal}개씩 설계하라.
+아래 각 목표마다 앞으로 여러 날에 걸쳐 하루에 몇 개씩 꺼내 쓸 "퀘스트 후보 목록(풀)"을 목표 옆에 적힌 개수만큼 설계하라. 개수를 채우려고 이름만 바꾼 비슷한 퀘스트를 넣지 말고, 서로 확실히 다른 행동으로 구성하라.
 
 [용사의 현재 상태]
 - Lv.${userState?.level || 1} ${userState?.title || "수련생"} · 연속 수행 ${userState?.streak || 0}일
@@ -228,6 +235,20 @@ ${goalLines}
       return parsed;
     });
 
+    // 이름이 거의 같은 퀘스트와 이미 완료한 퀘스트의 반복을 걸러내고, 비율을 기록 (품질 확인용)
+    const stats: { goalId: string; requested: number; received: number; duplicates: number }[] = [];
+    result.pools.forEach((pool: any, pi: number) => {
+      // id가 틀리면 요청 순서로 짝을 맞춤 (클라이언트와 같은 규칙)
+      const src = targetGoals.find((g: any) => g.id === pool.goal_id) || targetGoals[pi];
+      const idx = src ? targetGoals.indexOf(src) : -1;
+      const raw = Array.isArray(pool.quests) ? pool.quests : [];
+      const isHabit = (pool.pattern || src?.patternHint) !== "milestone";
+      const { kept, removed } = dedupeQuests(raw, src ? list(src.doneNames) : [], isHabit);
+      pool.quests = kept;
+      stats.push({ goalId: pool.goal_id, requested: idx >= 0 ? counts[idx] : 0, received: raw.length, duplicates: removed });
+    });
+    console.log(`[pool] model=${model}`, JSON.stringify(stats));
+
     // 유튜브 검색어가 있는 퀘스트만 실제 영상 추천을 붙임 (YouTube API 할당량 보호를 위해 상한)
     let ytCount = 0;
     for (const pool of result.pools) {
@@ -243,7 +264,7 @@ ${goalLines}
         delete q.youtube_query;
       }
     }
-    res.json({ model, pools: result.pools });
+    res.json({ model, pools: result.pools, stats });
   } catch (error: any) {
     refund(who.key); // 설계에 실패했으면 한도를 깎지 않음
     console.error("Pool generation error:", error);

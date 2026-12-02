@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import {
   type PoolGoal, buildDailyQuests, localCoachNote, needsNewPool, needsRefill, normalizePool,
-  mergePool, poolKeyOf, doneNamesOf, isActive,
+  mergePool, poolKeyOf, doneNamesOf, isActive, patternOf, preferenceOf,
 } from "./questPool";
 import { auth, db, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, setDoc, onSnapshot, User, deleteDoc } from "./firebase";
 
@@ -1327,8 +1327,10 @@ export default function DailyQuestWOD() {
             goals: targets.map((g) => ({
               id: g.id, name: g.name, deadline: g.deadline, note: g.note, stars: g.stars || 1,
               guideRequest: g.guideRequest || "", type: g.type || "auto", spent: totalMinutesOf(g.id),
-              // 새 풀이 아니라 보충이면 지금까지 끝낸 단계를 알려 줘서 이어서 설계하게 함
+              patternHint: patternOf(g), // 풀 크기를 정할 때 쓰는 추정 패턴
+              // 새 풀이 아니라 보충이면 지금까지 끝낸 단계와 취향(자주 완료/버린 퀘스트)을 알려 줌
               doneNames: needsNewPool(g) ? [] : doneNamesOf(g, days),
+              ...(needsNewPool(g) ? { liked: [], rejected: [] } : preferenceOf(g, days)),
             })),
           }),
         });
@@ -1363,9 +1365,12 @@ export default function DailyQuestWOD() {
           if (!p || sentKeys[g.id] !== poolKeyOf(g)) return g;
           const fresh = normalizePool(p.quests);
           if (fresh.length === 0) return g;
+          const pool = mergePool(g, fresh, days);
+          const ids = new Set(pool.map((x) => x.id));
           return {
             ...g,
-            pool: mergePool(g, fresh, days),
+            pool,
+            poolRejected: (g.poolRejected || []).filter((id) => ids.has(id)), // 사라진 항목 기록은 정리
             poolKey: poolKeyOf(g),
             poolPattern: p.pattern === "milestone" || p.pattern === "habit" ? p.pattern : g.poolPattern,
             poolCreatedAt: today,
@@ -1656,8 +1661,19 @@ export default function DailyQuestWOD() {
     }
   }
 
+  // 사용자가 버린 풀 항목을 목표에 기록 → 다음 설계에서 빼고, 보충 시 AI에 알려 줌
+  function markRejected(quests: Quest[]) {
+    const byGoal: Record<string, string[]> = {};
+    for (const q of quests) if (q.poolId && !q.done) (byGoal[q.goalId] ||= []).push(q.poolId);
+    if (Object.keys(byGoal).length === 0) return;
+    setGoals((gs) => gs.map((g) => byGoal[g.id]
+      ? { ...g, poolRejected: Array.from(new Set([...(g.poolRejected || []), ...byGoal[g.id]])) }
+      : g));
+  }
+
   function deleteQuest(qid: string) {
     if (!spend(COST.DELETE, "퀘스트 삭제")) return;
+    markRejected((days[today]?.quests || []).filter((q) => q.id === qid));
     if (activeQuest === qid) stopTimer();
     setDays((d) => ({ ...d, [today]: { ...d[today], quests: d[today].quests.filter((q) => q.id !== qid) } }));
     showToast(`퀘스트를 삭제했다 (-${COST.DELETE}P)`);
@@ -1671,6 +1687,7 @@ export default function DailyQuestWOD() {
     }
     if (!spend(COST.REGEN, "WOD 재생성")) return;
     stopTimer();
+    markRejected(todayEntry?.quests || []);
     generateWOD(true);
   }
 
