@@ -129,7 +129,7 @@ export function isQuotaError(error: any): boolean {
 }
 
 /** 디버깅용: 모델별 실패 사유 요약 (키 등 민감 정보는 담지 않음) */
-export interface Attempt { model: string; status: string; quota: boolean; message: string }
+export interface Attempt { model: string; status: string; quota: boolean; message: string; quotaId?: string; quotaValue?: string; retryDelay?: string }
 
 let client: GoogleGenAI | null = null;
 function getClient(): GoogleGenAI {
@@ -186,6 +186,24 @@ export async function effectiveChain(): Promise<string[]> {
   return chain.length > 0 ? chain : MODEL_CHAIN;
 }
 
+// 구글 검색 연동(grounding)은 별도 할당량을 쓰므로, 막히면 한동안 검색 없이 호출
+const USE_SEARCH = process.env.AI_USE_SEARCH !== "false";
+let searchBlockedUntil = 0;
+
+/** 할당량 오류 본문에서 어떤 할당량에 걸렸는지 추출 */
+function quotaDetail(e: any): { quotaId?: string; quotaValue?: string; retryDelay?: string } {
+  try {
+    const m = String(e?.message || "");
+    const body = JSON.parse(m.slice(m.indexOf("{")));
+    const details: any[] = body?.error?.details || [];
+    const v = details.flatMap((d) => d?.violations || [])[0] || {};
+    const retry = details.find((d) => d?.retryDelay)?.retryDelay;
+    return { quotaId: v.quotaId || v.quotaMetric, quotaValue: v.quotaValue, retryDelay: retry };
+  } catch {
+    return {};
+  }
+}
+
 export async function generateWithFallback<T>(
   prompt: string,
   system: string,
@@ -200,31 +218,41 @@ export async function generateWithFallback<T>(
   // 전부 쉬는 중이면 그래도 순서대로 한 번은 시도
   for (const model of available.length > 0 ? available : chain) {
     const isGemma = model.startsWith("gemma");
-    try {
-      const response = await getClient().models.generateContent({
-        model,
-        contents: isGemma ? `${system}\n\n${prompt}` : prompt,
-        config: isGemma ? {} : { systemInstruction: system, tools: [{ googleSearch: {} }] },
-      });
-      const text = response.text;
-      if (!text) throw new Error("Empty response");
-      return { model, result: parse(text) };
-    } catch (e: any) {
-      lastError = e;
-      const quota = isQuotaError(e);
-      attempts.push({
-        model,
-        status: String(e?.status ?? e?.code ?? e?.name ?? "error"),
-        quota,
-        message: String(e?.message || e).replace(/key=[^&\s"]+/gi, "key=***").slice(0, 300),
-      });
-      if (quota) {
-        sawQuota = true;
-        modelBlockedUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
-      } else if (Number(e?.status) === 404) {
-        modelBlockedUntil.set(model, Date.now() + MODEL_MISSING_MS); // 없는 모델은 하루 동안 시도 안 함
+    // 검색을 쓸 수 있으면 검색 포함 → 할당량에 막히면 같은 모델로 검색 없이 한 번 더
+    const variants = !isGemma && USE_SEARCH && Date.now() >= searchBlockedUntil ? [true, false] : [false];
+    for (const search of variants) {
+      try {
+        const response = await getClient().models.generateContent({
+          model,
+          contents: isGemma ? `${system}\n\n${prompt}` : prompt,
+          config: isGemma ? {} : { systemInstruction: system, ...(search ? { tools: [{ googleSearch: {} }] } : {}) },
+        });
+        const text = response.text;
+        if (!text) throw new Error("Empty response");
+        return { model: search ? model : `${model} (검색 없이)`, result: parse(text) };
+      } catch (e: any) {
+        lastError = e;
+        const quota = isQuotaError(e);
+        attempts.push({
+          model: search ? `${model} +검색` : model,
+          status: String(e?.status ?? e?.code ?? e?.name ?? "error"),
+          quota,
+          ...quotaDetail(e),
+          message: String(e?.message || e).replace(/key=[^&\s"]+/gi, "key=***").slice(0, 200),
+        });
+        console.warn(`[aiGuard] ${model}${search ? " +검색" : ""} 실패:`, e?.message || e);
+        if (quota && search) {
+          searchBlockedUntil = Date.now() + 60 * 60 * 1000; // 검색 할당량 문제일 수 있으니 1시간 검색 끔
+          continue; // 같은 모델을 검색 없이 재시도
+        }
+        if (quota) {
+          sawQuota = true;
+          modelBlockedUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
+        } else if (Number(e?.status) === 404) {
+          modelBlockedUntil.set(model, Date.now() + MODEL_MISSING_MS); // 없는 모델은 하루 동안 시도 안 함
+        }
+        break; // 다음 모델로
       }
-      console.warn(`[aiGuard] ${model} 실패 → 다음 모델 시도:`, e?.message || e);
     }
   }
   console.warn("[aiGuard] 모든 모델 실패:", JSON.stringify(attempts));
