@@ -268,13 +268,16 @@ ${goalLines}
   } catch (error: any) {
     refund(who.key); // 설계에 실패했으면 한도를 깎지 않음
     console.error("Pool generation error:", error);
+    // attempts: 모델별 실패 사유 (원인 파악용)
+    const attempts = error instanceof AllModelsFailedError ? error.attempts : undefined;
     if (error instanceof AllModelsFailedError && error.quota) {
       return res.status(429).json({
         code: "QUOTA_EXCEEDED",
         error: "API 할당량 초과(QUOTA_EXCEEDED): AI 가이드의 하루 수련 에너지가 고갈되었습니다.",
+        attempts,
       });
     }
-    res.status(500).json({ error: error?.message || "Pool generation failed" });
+    res.status(500).json({ error: error?.message || "Pool generation failed", attempts });
   }
 });
 

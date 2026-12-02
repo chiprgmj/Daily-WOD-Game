@@ -120,9 +120,15 @@ export async function identify(authHeader: string | undefined, ip: string): Prom
 // ── 모델 순서대로 호출 ──
 export function isQuotaError(error: any): boolean {
   if (!error) return false;
-  const s = `${error.code ?? ""} ${error.status ?? ""} ${error.message ?? ""} ${JSON.stringify(error)}`.toLowerCase();
-  return /429|quota|exhausted|rate[_-]?limit/.test(s);
+  const status = Number(error.status ?? error.code);
+  if (status === 429) return true;
+  // 숫자 "429"가 요청 id 등에 섞여 오판하지 않도록 문구로만 판단
+  const s = `${error.status ?? ""} ${error.message ?? ""}`.toLowerCase();
+  return /resource_exhausted|quota|rate[_ -]?limit|\b429\b/.test(s);
 }
+
+/** 디버깅용: 모델별 실패 사유 요약 (키 등 민감 정보는 담지 않음) */
+export interface Attempt { model: string; status: string; quota: boolean; message: string }
 
 let client: GoogleGenAI | null = null;
 function getClient(): GoogleGenAI {
@@ -134,7 +140,7 @@ function getClient(): GoogleGenAI {
 }
 
 export class AllModelsFailedError extends Error {
-  constructor(public quota: boolean, public lastError: any) {
+  constructor(public quota: boolean, public lastError: any, public attempts: Attempt[] = []) {
     super(quota ? "모든 AI 모델의 할당량이 소진되었습니다." : "모든 AI 모델 호출이 실패했습니다.");
   }
 }
@@ -154,6 +160,7 @@ export async function generateWithFallback<T>(
 ): Promise<{ model: string; result: T }> {
   let sawQuota = false;
   let lastError: any = null;
+  const attempts: Attempt[] = [];
   const now = Date.now();
   const available = MODEL_CHAIN.filter((m) => (modelBlockedUntil.get(m) || 0) <= now);
   // 전부 쉬는 중이면 그래도 순서대로 한 번은 시도
@@ -170,12 +177,20 @@ export async function generateWithFallback<T>(
       return { model, result: parse(text) };
     } catch (e: any) {
       lastError = e;
-      if (isQuotaError(e)) {
+      const quota = isQuotaError(e);
+      attempts.push({
+        model,
+        status: String(e?.status ?? e?.code ?? e?.name ?? "error"),
+        quota,
+        message: String(e?.message || e).replace(/key=[^&\s"]+/gi, "key=***").slice(0, 300),
+      });
+      if (quota) {
         sawQuota = true;
         modelBlockedUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
       }
       console.warn(`[aiGuard] ${model} 실패 → 다음 모델 시도:`, e?.message || e);
     }
   }
-  throw new AllModelsFailedError(sawQuota, lastError);
+  console.warn("[aiGuard] 모든 모델 실패:", JSON.stringify(attempts));
+  throw new AllModelsFailedError(sawQuota, lastError, attempts);
 }
