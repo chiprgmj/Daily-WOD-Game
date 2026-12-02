@@ -1,5 +1,5 @@
 import { initializeApp } from "firebase/app";
-import { getFirestore, doc, getDoc, setDoc, onSnapshot, updateDoc, setLogLevel } from "firebase/firestore";
+import { getFirestore, doc, getDoc, setDoc, onSnapshot, updateDoc, setLogLevel, deleteDoc } from "firebase/firestore";
 setLogLevel("silent");
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, User } from "firebase/auth";
 
@@ -19,5 +19,5 @@ const db = getFirestore(app, "ai-studio-dailyquestwod-5a7c1dfe-0328-445d-a245-16
 const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
 
-export { app, db, auth, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, getDoc, setDoc, onSnapshot, updateDoc };
+export { app, db, auth, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, getDoc, setDoc, onSnapshot, updateDoc, deleteDoc };
 export type { User };

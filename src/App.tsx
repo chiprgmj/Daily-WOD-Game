@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { auth, db, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, setDoc, onSnapshot, User, getDoc } from "./firebase";
+import { auth, db, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, setDoc, onSnapshot, User, getDoc, deleteDoc } from "./firebase";
 
 // ─────────────────────────────────────────────
 // 데일리 퀘스트 WOD v2 — AI 코치가 큰 목표를 오늘의 퀘스트로 쪼개주는 앱
@@ -13,6 +13,8 @@ interface Goal {
   color: string;
   stars?: number;
   guideRequest?: string;
+  type?: "milestone" | "habit" | "auto";
+  status?: "active" | "completed" | "failed";
 }
 
 interface Quest {
@@ -31,6 +33,8 @@ interface DayEntry {
   coachNote: string;
   bonus: boolean;
   penalized?: boolean;
+  freeAdds?: number;
+  regenCount?: number;
 }
 
 interface ItemsMap {
@@ -181,7 +185,7 @@ const ITEMS: ItemDef[] = [
   { id: "flower", emoji: "🌸", name: "길가의 야생화", rarity: "common" },
   { id: "leaf", emoji: "🍂", name: "마른 낙엽", rarity: "common" },
   { id: "shell", emoji: "🐚", name: "바스라진 조개껍질", rarity: "common" },
-  { id: "coin", emoji: "🪙", name: "찌그러진 동전", rarity: "common" },
+  { id: "coin", emoji: "💰", name: "찌그러진 동전", rarity: "common" },
   { id: "nail", emoji: "🔩", name: "녹슨 못", rarity: "common" },
   { id: "string", emoji: "🧵", name: "엉킨 실타래", rarity: "common" },
   { id: "bottle", emoji: "🍾", name: "빈 유리병", rarity: "common" },
@@ -212,7 +216,7 @@ const ITEMS: ItemDef[] = [
   { id: "hourglass", emoji: "⏳", name: "시간이 멈춘 모래시계", rarity: "rare" },
   { id: "scale", emoji: "⚖️", name: "기울어진 저울", rarity: "rare" },
   { id: "lantern", emoji: "🏮", name: "기름 없는 랜턴", rarity: "rare" },
-  { id: "torch", emoji: "횃불", name: "꺼지지 않는 불꽃", rarity: "rare" },
+  { id: "torch", emoji: "🔥", name: "꺼지지 않는 불꽃", rarity: "rare" },
   { id: "flashlight", emoji: "🔦", name: "마력 깃든 손전등", rarity: "rare" },
   { id: "gem_red", emoji: "♦️", name: "붉은 결정의 파편", rarity: "rare" },
   { id: "gem_blue", emoji: "🔷", name: "푸른 마나석", rarity: "rare" },
@@ -267,7 +271,12 @@ const DROP_RATE = 0.4;
 const PALETTE: Record<string, string> = {
   h: "#5C3A21", s: "#F1C27D", c: "#A3A3A3", p: "#5E4B3C", b: "#2D231C",
   L: "#8B5A2B", I: "#C0C0C0", D: "#6A6A6A", W: "#FFFFFF", G: "#E8B44C",
-  H: "#D32F2F", S: "#8B5A2B", O: "#111111", M: "#4FC3F7", ".": "transparent"
+  H: "#D32F2F", S: "#8B5A2B", O: "#111111", M: "#4FC3F7", ".": "transparent",
+  f: "#FFD54F", // Female hair (Bright yellow/blonde)
+  v: "#EC407A", // Female clothing/dress (Bright pink/rose)
+  k: "#EF5350", // Female hair ribbon/bow (Bright red)
+  K: "#B71C1C", // Female hair ribbon shadow (Dark red)
+  F: "#FFB300"  // Female hair shadow (Darker blonde)
 };
 
 const TIERS = [
@@ -352,30 +361,30 @@ const TIERS_FEMALE = [
   // 1: Novice (Female)
   [
     "............",
-    "............",
+    "....OkKO....",
     "....OOOO....",
-    "...OhhhhO...",
-    "..OhsOsOhO..",
-    "..OhsssOhO..",
-    "....OcccO...",
-    "...OccccoO..",
-    "...OOpOpO...",
-    "....ObObO...",
+    "...OffffO...",
+    "..OfsOsOfO..",
+    "..OfsssOfO..",
+    "....OvvvO...",
+    "...OvvvvOO..",
+    "...OOvOvO...",
+    "....OvOvO...",
     "....OOOO....",
     "............",
   ],
   // 2: Leather + Dagger (Female)
   [
     "............",
-    "............",
+    "....OkKO....",
     "....OOOO....",
-    "...OhhhhO...",
-    "..OhsOsOhO..",
-    "..OhsssOhO..",
+    "...OffffO...",
+    "..OfsOsOfO..",
+    "..OfsssOfO..",
     "....OLLLO...",
-    "...OLLLLoOW.",
-    "...OOpOpOOD.",
-    "....ObObO...",
+    "...OLLLLOOW.",
+    "...OOvOvOOD.",
+    "....OvOvO...",
     "....OOOO....",
     "............",
   ],
@@ -384,12 +393,12 @@ const TIERS_FEMALE = [
     "............",
     "..........W.",
     "....OOOO..W.",
-    "...OhhhhO.W.",
-    "..OhsOsOhOW.",
-    "..OhsssOhOW.",
+    "...OffffO.W.",
+    "..OfsOsOfOW.",
+    "..OfsssOfOW.",
     "....OIIIO.W.",
     "...OIIIIOOW.",
-    "...OOpOpOOG.",
+    "...OOvOvOOG.",
     "....OIOIO...",
     "....OOOO....",
     "............",
@@ -401,25 +410,25 @@ const TIERS_FEMALE = [
     "..OIIIIO..W.",
     ".OIIIIIIO.W.",
     ".OIIIIIIO.W.",
-    "..OhIIIOh.W.",
-    ".OOOhIIIO.W.",
-    ".OSOhIIIOO.W.",
-    ".OSOhIIIOO.G.",
+    "..OfIIIOf.W.",
+    ".OOOfIIIO.W.",
+    ".OSOfIIIOO.W.",
+    ".OSOfIIIOO.G.",
     ".OOOIIIO....",
     "....OOOO....",
     "............",
   ],
   // 5: Paladin (Female)
   [
-    "....OO....M.",
-    "...OHHO...M.",
+    "....OO....v.",
+    "...OHHO...v.",
     "..OGGGGO..W.",
     ".OGGGGGGO.W.",
     ".OGGGGGGO.W.",
-    "..OhGGGOh.W.",
-    ".OOOhGGGO.W.",
-    ".OSOhGGGOO.W.",
-    ".OSOhGGGOO.G.",
+    "..OfGGGOf.W.",
+    ".OOOfGGGO.W.",
+    ".OSOfGGGOO.W.",
+    ".OSOfGGGOO.G.",
     ".OOOGGGO....",
     "....OOOO....",
     "............",
@@ -485,6 +494,54 @@ const LOOT: Record<string, string[]> = {
   rest:   ["모닥불의 온기로 HP가 가득 찼다 🔥", "충분한 휴식, 내일의 검이 더 날카로워진다 🌙"],
 };
 
+function renderTextWithLinks(text: string) {
+  if (!text) return null;
+  const regex = /(\[([^\]]+)\]\((https?:\/\/[^\s\)]+)\))|(https?:\/\/[^\s\)]+)/g;
+  const parts = [];
+  let lastIndex = 0;
+  let match;
+  const localRegex = new RegExp(regex);
+  while ((match = localRegex.exec(text)) !== null) {
+    const matchIndex = match.index;
+    if (matchIndex > lastIndex) {
+      parts.push(text.substring(lastIndex, matchIndex));
+    }
+    if (match[1]) {
+      const label = match[2];
+      const url = match[3];
+      parts.push(
+        <a
+          key={matchIndex}
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[#6FA8DC] hover:text-[#8fc0ef] underline font-semibold break-all transition-all inline-flex items-center gap-1"
+        >
+          {label}
+        </a>
+      );
+    } else {
+      const url = match[4] || match[0];
+      parts.push(
+        <a
+          key={matchIndex}
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[#6FA8DC] hover:text-[#8fc0ef] underline font-semibold break-all transition-all inline-flex items-center gap-1"
+        >
+          {url}
+        </a>
+      );
+    }
+    lastIndex = localRegex.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parts.push(text.substring(lastIndex));
+  }
+  return <>{parts}</>;
+}
+
 function todayKey(offset = 0): string {
   const d = new Date();
   d.setDate(d.getDate() + offset);
@@ -498,6 +555,22 @@ function levelInfo(xp: number) {
   const next = LEVELS[idx + 1] || null;
   const progress = next ? (xp - cur.xp) / (next.xp - cur.xp) : 1;
   return { level: idx + 1, ...cur, next, progress };
+}
+
+function getPoeticQuote(title: string, goals: any[], xp: number, streak: number): string {
+  const activeGoals = (goals || []).filter(g => g.status !== "completed" && g.status !== "failed");
+  const primaryGoal = activeGoals.length > 0 ? activeGoals[0].name : "끝없는 자아 수련";
+  const templates = [
+    `${streak > 0 ? `${streak}일의 밤낮을 지새우며 ` : ""}'${primaryGoal}'의 비전서를 완독해 나가는 ${title}`,
+    `${xp}XP에 달하는 경험의 파편이 증명하듯, 매일 '${primaryGoal}'의 마수를 묵묵히 꺾어내는 기사`,
+    `치열하게 '${primaryGoal}'에 임하며 세속의 한계를 허물어가는 굳건한 수도자`,
+    `${streak > 0 ? `${streak}일간의 성전에서 승리하여 ` : ""}'${primaryGoal}'의 성화를 우뚝 세운 위대한 ${title}`,
+    `${xp}XP의 신성한 지혜를 쌓아 올리며 오직 '${primaryGoal}'이라는 한 길만을 개척하는 탐구자`,
+    `${streak > 0 ? `${streak}일간 타오르는 의지로 ` : ""}'${primaryGoal}'의 영웅담을 기록 중인 명예로운 ${title}`
+  ];
+  
+  const idx = (primaryGoal.length + streak + xp) % templates.length;
+  return templates[idx];
 }
 
 // 마감일까지 남은 일수 계산
@@ -548,6 +621,46 @@ function findQuestInDays(daysObj: any, qid: string): { quest: any; date: string 
 
 const STORAGE_KEY = "wod-state-v2";
 const uid = (): string => Math.random().toString(36).slice(2, 9);
+
+const formatGoalTime = (totalMinutes: number) => {
+  if (totalMinutes <= 0) {
+    return {
+      formatted: "0분",
+      literal: "0",
+      d: 0, h: 0, m: 0
+    };
+  }
+
+  const d = Math.floor(totalMinutes / (24 * 60));
+  const h = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const m = totalMinutes % 60;
+  
+  // 0인 단위는 한글 표시에서 생략
+  const parts: string[] = [];
+  if (d > 0) parts.push(`${d}일`);
+  if (h > 0) parts.push(`${h}시간`);
+  if (m > 0) parts.push(`${m}분`);
+  const formatted = parts.join(" ") || "0분";
+
+  // 기준 상한에 따라 리터럴 포맷 생략 설정 (ex. d가 0이면 h:mm만, h도 0이면 m만)
+  let literal = "";
+  if (d > 0) {
+    const hh = String(h).padStart(2, "0");
+    const mm = String(m).padStart(2, "0");
+    literal = `${d}:${hh}:${mm}`;
+  } else if (h > 0) {
+    const mm = String(m).padStart(2, "0");
+    literal = `${h}:${mm}`;
+  } else {
+    literal = `${m}`;
+  }
+  
+  return {
+    formatted,
+    literal,
+    d, h, m
+  };
+};
 
 // Robust key-value storage helper with cloud and localStorage support
 const storageHelper = {
@@ -604,6 +717,7 @@ export default function DailyQuestWOD() {
   const [showAllItems, setShowAllItems] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [generating, setGenerating] = useState<boolean>(false);
+  const generatingRef = useRef<boolean>(false);
   const [quotaExceededModalOpen, setQuotaExceededModalOpen] = useState<boolean>(false);
   const [shuffleSeed, setShuffleSeed] = useState<number>(0);
   const [calYear, setCalYear] = useState<number>(new Date().getFullYear());
@@ -613,6 +727,10 @@ export default function DailyQuestWOD() {
   const [heroes, setHeroes] = useState<Hero[]>([]);
   const [pointLogs, setPointLogs] = useState<PointLog[]>([]);
   const [showPointHistory, setShowPointHistory] = useState<boolean>(false);
+  const [showResetConfirmModal, setShowResetConfirmModal] = useState<boolean>(false);
+  const [showCompletedQuests, setShowCompletedQuests] = useState<boolean>(false);
+  const [showQuestTransitionModal, setShowQuestTransitionModal] = useState<boolean>(false);
+  const [pendingStartQuest, setPendingStartQuest] = useState<Quest | null>(null);
 
   useEffect(() => {
     if (bgmAudioRef.current) {
@@ -655,12 +773,14 @@ export default function DailyQuestWOD() {
   const [goalNote, setGoalNote] = useState<string>("");
   const [goalStars, setGoalStars] = useState<number>(0);
   const [goalGuideRequest, setGoalGuideRequest] = useState<string>("");
+  const [goalType, setGoalType] = useState<"milestone" | "habit" | "auto">("auto");
   const [editingGoalId, setEditingGoalId] = useState<string | null>(null);
   const [editGoalName, setEditGoalName] = useState<string>("");
   const [editGoalDeadline, setEditGoalDeadline] = useState<string>("");
   const [editGoalNote, setEditGoalNote] = useState<string>("");
   const [editGoalStars, setEditGoalStars] = useState<number>(0);
   const [editGoalGuideRequest, setEditGoalGuideRequest] = useState<string>("");
+  const [editGoalType, setEditGoalType] = useState<"milestone" | "habit" | "auto">("auto");
   const [editingId, setEditingId] = useState<string | null>(null);  // 수정 중인 퀘스트 id
   const [editName, setEditName] = useState<string>("");
   const [editMin, setEditMin] = useState<number | string>(30);
@@ -1228,11 +1348,12 @@ export default function DailyQuestWOD() {
 
   // 새로운 날: 목표가 있는데 오늘 WOD가 없으면 AI 코치가 자동 설계
   useEffect(() => {
-    if (!loaded || generating) return;
-    if (goals.length > 0 && !days[today]) {
+    if (!loaded || isFetchingCloud || generating || generatingRef.current) return;
+    const activeGoals = goals.filter((g) => g.status !== "completed" && g.status !== "failed");
+    if (activeGoals.length > 0 && !days[today]) {
       generateWOD(false);
     }
-  }, [loaded, goals, days]);
+  }, [loaded, isFetchingCloud, goals, days]);
 
   // 오늘 요일 기준 가용 시간 (토/일 = 주말)
   function availToday(): number {
@@ -1244,167 +1365,234 @@ export default function DailyQuestWOD() {
   // AI 코치: 목표·기한·최근 수행 기록을 보고 오늘의 WOD 설계
   // ─────────────────────────────────────────────
   async function generateWOD(isRegen: boolean) {
-    if (goals.length === 0) return;
+    if (generatingRef.current) return;
+    const activeGoals = goals.filter((g) => g.status !== "completed" && g.status !== "failed");
+    if (activeGoals.length === 0) return;
+    const today = todayKey();
+    if (!isRegen && days[today] && days[today].quests && days[today].quests.length > 0) {
+      return;
+    }
+    
+    generatingRef.current = true;
     setGenerating(true);
-    const avail = availToday();
-
-    // 기존에 완료한 퀘스트 보존 (재생성 시)
-    const doneQuests = isRegen ? (days[today]?.quests || []).filter((q) => q.done) : [];
-    const doneMinutes = doneQuests.reduce((s, q) => s + q.minutes, 0);
-    const actualAvail = Math.max(15, avail - doneMinutes); // 최소 15분은 할당
-
-    // 최근 7일 수행 기록 요약 (목표별로 어떤 퀘스트를 얼마나 했는지)
-    const historyLines: string[] = [];
-    for (let i = 1; i <= 7; i++) {
-      const k = todayKey(-i);
-      const dq = days[k]?.quests || [];
-      const done = dq.filter((q) => q.done);
-      if (done.length > 0) {
-        historyLines.push(`${i}일 전: ${done.map((q) => `[${goalNameOf(q.goalId)}] ${q.name}(${q.minutes}분)`).join(", ")}`);
-      }
-    }
-
-    // 용사 상태 요약: 코칭 톤·휴식 권장 판단의 근거
-    const lv = levelInfo(xp);
-    let done7 = 0, total7 = 0, recent3Min = 0;
-    for (let i = 1; i <= 7; i++) {
-      const dq = days[todayKey(-i)]?.quests || [];
-      done7 += dq.filter((q) => q.done).length;
-      total7 += dq.length;
-      if (i <= 3) recent3Min += dq.filter((q) => q.done).reduce((s, q) => s + q.minutes, 0);
-    }
-    const doneRate7 = total7 > 0 ? `${Math.round((done7 / total7) * 100)}% (${done7}/${total7})` : "기록 없음";
-
-    // 연속 수행일수 계산
-    let stk = 0;
-    for (let i = 1; i <= 365; i++) {
-      const dq = days[todayKey(-i)]?.quests || [];
-      if (dq.some((q) => q.done)) stk++;
-      else break;
-    }
-
-    const goalsSummary = goals.map((g) => ({
-      id: g.id,
-      name: g.name,
-      deadline: g.deadline,
-      spent: totalMinutesOf(g.id),
-      note: g.note,
-      guideRequest: g.guideRequest || "",
-    }));
 
     try {
-      const response = await fetch("/api/coach/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          goals: goalsSummary,
-          historyLines,
-          userState: {
-            level: lv.level,
-            title: lv.title,
-            xp: xp,
-            streak: stk,
-            doneRate7,
-            recent3Min
+      const avail = availToday();
+
+      // 기존에 완료한 퀘스트 보존 (재생성 시)
+      const doneQuests = isRegen ? (days[today]?.quests || []).filter((q) => q.done) : [];
+      const doneMinutes = doneQuests.reduce((s, q) => s + q.minutes, 0);
+      const actualAvail = Math.max(15, avail - doneMinutes); // 최소 15분은 할당
+
+      // 최근 7일 수행 기록 요약 (목표별로 어떤 퀘스트를 얼마나 했는지)
+      const historyLines: string[] = [];
+      for (let i = 1; i <= 7; i++) {
+        const k = todayKey(-i);
+        const dq = days[k]?.quests || [];
+        const done = dq.filter((q) => q.done);
+        if (done.length > 0) {
+          historyLines.push(`${i}일 전: ${done.map((q) => `[${goalNameOf(q.goalId)}] ${q.name}(${q.minutes}분)`).join(", ")}`);
+        }
+      }
+
+      // 용사 상태 요약: 코칭 톤·휴식 권장 판단의 근거
+      const lv = levelInfo(xp);
+      let done7 = 0, total7 = 0, recent3Min = 0;
+      for (let i = 1; i <= 7; i++) {
+        const dq = days[todayKey(-i)]?.quests || [];
+        done7 += dq.filter((q) => q.done).length;
+        total7 += dq.length;
+        if (i <= 3) recent3Min += dq.filter((q) => q.done).reduce((s, q) => s + q.minutes, 0);
+      }
+      const doneRate7 = total7 > 0 ? `${Math.round((done7 / total7) * 100)}% (${done7}/${total7})` : "기록 없음";
+
+      // 연속 수행일수 계산
+      let stk = 0;
+      for (let i = 1; i <= 365; i++) {
+        const dq = days[todayKey(-i)]?.quests || [];
+        if (dq.some((q) => q.done)) stk++;
+        else break;
+      }
+
+      const goalsSummary = activeGoals.map((g) => ({
+        id: g.id,
+        name: g.name,
+        deadline: g.deadline,
+        spent: totalMinutesOf(g.id),
+        note: g.note,
+        stars: g.stars || 1,
+        guideRequest: g.guideRequest || "",
+        type: g.type || "auto",
+      }));
+
+      try {
+        const idToken = user ? await user.getIdToken() : "";
+        const response = await fetch("/api/coach/generate", {
+          method: "POST",
+          headers: { 
+            "Content-Type": "application/json",
+            ...(idToken ? { "Authorization": `Bearer ${idToken}` } : {})
           },
-          avail: actualAvail,
-        }),
-      });
+          body: JSON.stringify({
+            userId: user?.uid || null,
+            todayDate: today,
+            isRegen,
+            goals: goalsSummary,
+            historyLines,
+            userState: {
+              level: lv.level,
+              title: lv.title,
+              xp: xp,
+              streak: stk,
+              doneRate7,
+              recent3Min
+            },
+            avail: actualAvail,
+          }),
+        });
 
-      if (!response.ok) {
-        let isQuota = response.status === 429;
-        let errMsg = "WOD generation request failed";
-        try {
-          const errData = await response.json();
-          if (errData?.code === "QUOTA_EXCEEDED") {
-            isQuota = true;
+        if (!response.ok) {
+          let isQuota = response.status === 429;
+          let isAlreadyExists = response.status === 409;
+          let errMsg = "WOD generation request failed";
+          try {
+            const errData = await response.json();
+            if (errData?.code === "QUOTA_EXCEEDED") {
+              isQuota = true;
+            }
+            if (errData?.code === "ALREADY_EXISTS") {
+              isAlreadyExists = true;
+            }
+            if (errData?.error) {
+              errMsg = errData.error;
+            }
+          } catch (_) {}
+          
+          const errObj: any = new Error(errMsg);
+          if (isQuota) {
+            errObj.code = "QUOTA_EXCEEDED";
           }
-          if (errData?.error) {
-            errMsg = errData.error;
+          if (isAlreadyExists) {
+            errObj.code = "ALREADY_EXISTS";
           }
-        } catch (_) {}
-        
-        const errObj: any = new Error(errMsg);
-        if (isQuota) {
-          errObj.code = "QUOTA_EXCEEDED";
+          throw errObj;
         }
-        throw errObj;
-      }
 
-      const parsed = await response.json();
+        const parsed = await response.json();
 
-      const quests: Quest[] = (parsed.quests || []).slice(0, 6).map((q: any) => {
-        const goal = goals.find((g) => g.id === q.goal_id) || goals[0];
-        const nid = uid();
-        return {
-          id: nid,
-          goalId: goal.id,
-          name: String(q.name || "수련"),
-          minutes: Math.max(10, Math.min(90, Number(q.minutes) || 30)),
-          action: ACTIONS[q.action] ? q.action : actionOf(nid),
-          reason: q.reason || "",
-          color: goal.color,
+        const quests: Quest[] = (parsed.quests || []).slice(0, 6).map((q: any) => {
+          const goal = goals.find((g) => g.id === q.goal_id) || goals[0];
+          const nid = uid();
+          return {
+            id: nid,
+            goalId: goal.id,
+            name: String(q.name || "수련"),
+            minutes: Math.max(10, Math.min(90, Number(q.minutes) || 30)),
+            action: ACTIONS[q.action] ? q.action : actionOf(nid),
+            reason: q.reason || "",
+            color: goal.color,
+            done: false,
+          };
+        });
+
+        if (quests.length === 0) {
+          throw new Error("Empty response");
+        }
+
+        setDays((d) => {
+          const prevRegen = d[today]?.regenCount || 0;
+          return {
+            ...d,
+            [today]: {
+              quests: isRegen ? [...doneQuests, ...quests] : quests,
+              coachNote: parsed.coach_note || "",
+              bonus: d[today]?.bonus || false,
+              freeAdds: d[today]?.freeAdds || 0,
+              regenCount: isRegen ? prevRegen + 1 : prevRegen,
+            }
+          };
+        });
+        if (isRegen) {
+          showToast("가이드가 퀘스트 보드를 다시 짰다 📋");
+        }
+      } catch (e: any) {
+        if (e?.code === "ALREADY_EXISTS") {
+          console.log("WOD already exists in Firestore, skipping generation and fallback.");
+          return;
+        }
+        console.warn("AI Generation Error, falling back to local auto distribution:", e);
+        const isQuota = e?.code === "QUOTA_EXCEEDED";
+
+        // API 실패 시 대비책: 기한 임박 순으로 시간을 단순 배분
+        const sorted = [...goals].sort((a, b) => (dday(a.deadline) ?? 9999) - (dday(b.deadline) ?? 9999));
+        const per = Math.max(20, Math.floor(actualAvail / Math.max(1, sorted.length)));
+        const fallbackActs = ["battle", "mine", "build", "study"];
+        const quests: Quest[] = sorted.slice(0, 4).map((g, i) => ({
+          id: uid(),
+          goalId: g.id,
+          name: `「${g.name}」 집중 수련`,
+          minutes: per,
+          action: fallbackActs[i % fallbackActs.length],
+          reason: "가이드와 연결이 닿지 않아 기본 배분으로 짰다, 용사여.",
+          color: g.color,
           done: false,
-        };
-      });
+        }));
+        setDays((d) => {
+          const prevRegen = d[today]?.regenCount || 0;
+          return {
+            ...d,
+            [today]: {
+              quests: isRegen ? [...doneQuests, ...quests] : quests,
+              coachNote: isQuota 
+                ? "가이드의 수련 에너지가 소진되어 모닥불 곁에 임시 수련 보드를 준비했소." 
+                : "길드가 다소 혼잡하여 가이드와의 서신 연결이 원활하지 못해 임시 WOD를 발급했소.",
+              bonus: d[today]?.bonus || false,
+              freeAdds: d[today]?.freeAdds || 0,
+              regenCount: isRegen ? prevRegen + 1 : prevRegen,
+            }
+          };
+        });
 
-      if (quests.length === 0) {
-        throw new Error("Empty response");
-      }
-
-      setDays((d) => ({
-        ...d,
-        [today]: {
-          quests: isRegen ? [...doneQuests, ...quests] : quests,
-          coachNote: parsed.coach_note || "",
-          bonus: d[today]?.bonus || false,
-          freeAdds: d[today]?.freeAdds || 0,
+        if (isQuota) {
+          setQuotaExceededModalOpen(true);
+        } else {
+          showToast("가이드 연결에 실패해 기본 WOD로 배분했다");
         }
-      }));
-      if (isRegen) {
-        showToast("가이드가 퀘스트 보드를 다시 짰다 📋");
       }
-    } catch (e: any) {
-      console.warn("AI Generation Error, falling back to local auto distribution:", e);
-      const isQuota = e?.code === "QUOTA_EXCEEDED";
-
-      // API 실패 시 대비책: 기한 임박 순으로 시간을 단순 배분
-      const sorted = [...goals].sort((a, b) => (dday(a.deadline) ?? 9999) - (dday(b.deadline) ?? 9999));
-      const per = Math.max(20, Math.floor(actualAvail / Math.max(1, sorted.length)));
-      const fallbackActs = ["battle", "mine", "build", "study"];
-      const quests: Quest[] = sorted.slice(0, 4).map((g, i) => ({
-        id: uid(),
-        goalId: g.id,
-        name: `「${g.name}」 집중 수련`,
-        minutes: per,
-        action: fallbackActs[i % fallbackActs.length],
-        reason: "가이드와 연결이 닿지 않아 기본 배분으로 짰다, 용사여.",
-        color: g.color,
-        done: false,
-      }));
-      setDays((d) => ({
-        ...d,
-        [today]: {
-          quests: isRegen ? [...doneQuests, ...quests] : quests,
-          coachNote: isQuota 
-            ? "가이드의 수련 에너지가 소진되어 모닥불 곁에 임시 수련 보드를 준비했소." 
-            : "길드가 다소 혼잡하여 가이드와의 서신 연결이 원활하지 못해 임시 WOD를 발급했소.",
-          bonus: d[today]?.bonus || false,
-          freeAdds: d[today]?.freeAdds || 0,
-        }
-      }));
-
-      if (isQuota) {
-        setQuotaExceededModalOpen(true);
-      } else {
-        showToast("가이드 연결에 실패해 기본 WOD로 배분했다");
-      }
+    } finally {
+      generatingRef.current = false;
+      setGenerating(false);
     }
-    setGenerating(false);
   }
 
   function goalNameOf(gid: string): string {
     return goals.find((g) => g.id === gid)?.name || "기타";
+  }
+
+  function renderTextWithLinks(text: string) {
+    if (!text) return null;
+    const urlRegex = /(https?:\/\/[^\s]+)/g;
+    const parts = text.split(urlRegex);
+    return (
+      <>
+        {parts.map((part, index) => {
+          if (urlRegex.test(part)) {
+            return (
+              <a
+                key={index}
+                href={part}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#6FA8DC] hover:underline break-all font-semibold inline-flex items-center gap-0.5"
+              >
+                {part} 🔗
+              </a>
+            );
+          }
+          return part;
+        })}
+      </>
+    );
   }
 
   // 액션이 지정되지 않은 퀘스트(직접 추가 등)는 id 기반으로 기본 장면 배정
@@ -1462,7 +1650,7 @@ export default function DailyQuestWOD() {
           ...currentDay,
           quests: updated,
           bonus: currentDay.bonus || bonusNow,
-          freeAdds: (currentDay.freeAdds || 0) + 1
+          freeAdds: currentDay.freeAdds || 0
         }
       };
     });
@@ -1538,7 +1726,9 @@ export default function DailyQuestWOD() {
     showToast(`퀘스트를 변경했다 (-${COST.EDIT}P)`);
   }
   async function suggestEdit(q: Quest) {
+    if (generatingRef.current) return;
     const goal = goals.find(g => g.id === q.goalId);
+    generatingRef.current = true;
     setGenerating(true);
     try {
       const response = await fetch("/api/coach/suggestEdit", {
@@ -1584,6 +1774,7 @@ export default function DailyQuestWOD() {
         showToast("조언을 가져오는데 실패했습니다.");
       }
     } finally {
+      generatingRef.current = false;
       setGenerating(false);
     }
   }
@@ -1591,8 +1782,10 @@ export default function DailyQuestWOD() {
 
   
   async function addAiQuest() {
-    if (goals.length === 0) {
-      showToast("먼저 목표를 하나 이상 설정해주세요.");
+    if (generatingRef.current) return;
+    const activeGoals = goals.filter((g) => g.status !== "completed" && g.status !== "failed");
+    if (activeGoals.length === 0) {
+      showToast("먼저 수립된 활성 목표가 있어야 합니다.");
       return;
     }
     
@@ -1603,11 +1796,12 @@ export default function DailyQuestWOD() {
       if (!spend(COST.ADD, "AI 추천 퀘스트 추가")) return;
     }
 
+    generatingRef.current = true;
     setGenerating(true);
 
     try {
       // 통계 요약
-      const goalsSummary = goals.map(g => {
+      const goalsSummary = activeGoals.map(g => {
         const matchingQuests = Object.values(days).flatMap((d: any) => d.quests || []).filter(q => q.goalId === g.id);
         const spent = matchingQuests.filter(q => q.done).reduce((s, q) => s + q.minutes, 0);
         return { ...g, spent };
@@ -1693,6 +1887,7 @@ export default function DailyQuestWOD() {
         showToast("퀘스트 추천에 실패했습니다.");
       }
     } finally {
+      generatingRef.current = false;
       setGenerating(false);
     }
   }
@@ -1747,6 +1942,11 @@ export default function DailyQuestWOD() {
   }
 
   function regenWOD() {
+    const currentRegenCount = todayEntry?.regenCount || 0;
+    if (currentRegenCount >= 2) {
+      showToast("⚠️ 오늘의 WOD 재생성 횟수(하루 최대 2회)를 모두 소모하였습니다.", 3500);
+      return;
+    }
     if (!spend(COST.REGEN, "WOD 재생성")) return;
     stopTimer();
     generateWOD(true);
@@ -1764,6 +1964,45 @@ export default function DailyQuestWOD() {
   }
 
   // ── 타이머 ──
+  function handleTransitionWithSave() {
+    if (!activeQuest || !pendingStartQuest) return;
+    const activeQ = todayQuests.find((x) => x.id === activeQuest);
+    if (activeQ) {
+      const remainingMinutes = Math.max(1, Math.ceil(remaining / 60));
+      setDays((prev) => {
+        const currentToday = todayKey();
+        const entry = prev[currentToday];
+        if (!entry) return prev;
+        const updatedQuests = entry.quests.map((x) => {
+          if (x.id === activeQuest) {
+            return { ...x, minutes: remainingMinutes };
+          }
+          return x;
+        });
+        return {
+          ...prev,
+          [currentToday]: {
+            ...entry,
+            quests: updatedQuests,
+          },
+        };
+      });
+      showToast(`[${activeQ.name}]의 남은 시간이 ${remainingMinutes}분으로 저장되었습니다! 💾`);
+    }
+    const nextQuest = pendingStartQuest;
+    setPendingStartQuest(null);
+    setShowQuestTransitionModal(false);
+    startTimer(nextQuest);
+  }
+
+  function handleTransitionWithoutSave() {
+    if (!pendingStartQuest) return;
+    const nextQuest = pendingStartQuest;
+    setPendingStartQuest(null);
+    setShowQuestTransitionModal(false);
+    startTimer(nextQuest);
+  }
+
   function startTimer(q: Quest) {
     stopTimer();
     setActiveQuest(q.id);
@@ -1872,10 +2111,11 @@ export default function DailyQuestWOD() {
       note: goalNote.trim(),
       color: GOAL_COLORS[goals.length % GOAL_COLORS.length],
       stars: goalStars,
-      guideRequest: goalGuideRequest.trim()
+      guideRequest: goalGuideRequest.trim(),
+      type: goalType
     };
     setGoals((gs) => [...gs, g]);
-    setGoalName(""); setGoalDeadline(""); setGoalNote(""); setGoalStars(0); setGoalGuideRequest("");
+    setGoalName(""); setGoalDeadline(""); setGoalNote(""); setGoalStars(0); setGoalGuideRequest(""); setGoalType("auto");
     play("add");
     showToast("목표 등록 완료. 다음 WOD 설계에 반영된다");
   }
@@ -1883,7 +2123,7 @@ export default function DailyQuestWOD() {
   function saveEditGoal(gid: string) {
     const name = editGoalName.trim();
     if (!name) return;
-    setGoals(gs => gs.map(g => g.id === gid ? { ...g, name, deadline: editGoalDeadline || null, note: editGoalNote.trim(), stars: editGoalStars, guideRequest: editGoalGuideRequest.trim() } : g));
+    setGoals(gs => gs.map(g => g.id === gid ? { ...g, name, deadline: editGoalDeadline || null, note: editGoalNote.trim(), stars: editGoalStars, guideRequest: editGoalGuideRequest.trim(), type: editGoalType } : g));
     setEditingGoalId(null);
     showToast("목표가 수정되었습니다.");
   }
@@ -1896,11 +2136,113 @@ export default function DailyQuestWOD() {
     });
   }
 
+  function completeGoal(gid: string, success: boolean) {
+    const targetGoal = goals.find((g) => g.id === gid);
+    if (!targetGoal) return;
+    
+    const finalStatus = success ? "completed" : "failed";
+    setGoals((gs) => gs.map((g) => g.id === gid ? { ...g, status: finalStatus } : g));
+    
+    if (success) {
+      setXp((prev) => prev + 200);
+      setPoints((prev) => prev + 100);
+      addPointLog(100, `🏆 목표 원정 성공: [${targetGoal.name}]`);
+      play("levelup");
+      showToast(`🏆 원정 대성공! [${targetGoal.name}] 목표를 완수하여 명예를 높였습니다! (+200XP / +100P) 🎉`, 5000);
+    } else {
+      setXp((prev) => prev + 50);
+      setPoints((prev) => prev + 20);
+      addPointLog(20, `💀 목표 원정 종결: [${targetGoal.name}]`);
+      play("penalty");
+      showToast(`💀 [${targetGoal.name}] 목표 원정이 종결되었습니다. 아카이브에 기록됩니다. (+50XP / +20P 격려 보상)`, 5000);
+    }
+  }
+
+  function reactivateGoal(gid: string) {
+    const targetGoal = goals.find((g) => g.id === gid);
+    if (!targetGoal) return;
+    setGoals((gs) => gs.map((g) => g.id === gid ? { ...g, status: "active" } : g));
+    play("add");
+    showToast(`📜 [${targetGoal.name}] 목표를 다시 활성화했습니다. 원정을 이어나가십시오!`);
+  }
+
+  const resetAllData = async () => {
+    setIsFetchingCloud(true);
+    try {
+      if (user) {
+        await deleteDoc(doc(db, "users", user.uid));
+      }
+      if (typeof window !== "undefined" && window.localStorage) {
+        window.localStorage.removeItem(STORAGE_KEY);
+      }
+      if (typeof window !== "undefined" && (window as any).storage?.set) {
+        try {
+          await (window as any).storage.set(STORAGE_KEY, "");
+        } catch (e) {
+          console.warn("Platform storage set error:", e);
+        }
+      }
+      
+      setGoals([]);
+      setXp(0);
+      setPoints(START_POINTS);
+      setWeekdayMin(90);
+      setWeekendMin(120);
+      setDays({});
+      setItems({});
+      setGender("M");
+      setNotifyEnabled(false);
+      setNotifyTime("09:00");
+      setActiveQuest(null);
+      setTimerEndTime(null);
+      setTimerPausedRemaining(null);
+      setRunning(false);
+      setHeroes([]);
+      setPointLogs([]);
+      
+      lastSyncPayloadRef.current = null;
+      lastSavedCloudPayloadRef.current = null;
+      
+      showToast("모든 데이터가 성공적으로 삭제되었으며, 처음부터 다시 시작합니다! ⚡", 3500);
+      setTimeout(() => {
+        if (typeof window !== "undefined") {
+          window.location.reload();
+        }
+      }, 1500);
+    } catch (error) {
+      console.error("데이터 삭제 중 오류 발생:", error);
+      showToast("데이터 삭제 중 오류가 발생했습니다. 다시 시도해주세요.");
+    } finally {
+      setIsFetchingCloud(false);
+    }
+  };
+
   // ── 파생 데이터 ──
   const doneCount = todayQuests.filter((q) => q.done).length;
   const totalCount = todayQuests.length;
   const allClear = totalCount > 0 && doneCount === totalCount;
   const info = levelInfo(xp);
+
+  // 누적 전적 데이터 집계
+  const dayEntries = Object.values(days) as DayEntry[];
+
+  const allTimeWodCompletes = dayEntries.filter(
+    (entry) => entry.quests && entry.quests.length > 0 && entry.quests.every((q) => q.done)
+  ).length;
+
+  const allTimeCompletedQuests = dayEntries.reduce(
+    (sum, entry) => sum + (entry.quests ? entry.quests.filter((q) => q.done).length : 0),
+    0
+  );
+
+  const allTimeTotalQuests = dayEntries.reduce(
+    (sum, entry) => sum + (entry.quests ? entry.quests.length : 0),
+    0
+  );
+
+  const allTimeSuccessRate = allTimeTotalQuests > 0 
+    ? Math.round((allTimeCompletedQuests / allTimeTotalQuests) * 100) 
+    : 0;
 
   // ── 영웅 환생 로직 ──
   const reincarnateHero = () => {
@@ -1928,28 +2270,32 @@ export default function DailyQuestWOD() {
     setShareQuote("");
     
     try {
+      const dateStr = todayKey();
+      const cachedQuoteKey = `daily_quote_${dateStr}`;
+      const cachedQuote = await storageHelper.get(cachedQuoteKey);
+      if (cachedQuote) {
+        setShareQuote(cachedQuote);
+        setIsShareLoading(false);
+        return;
+      }
+
       const titleStr = `${info.title} (환생 ${heroes.length}회차)`;
       
-      const res = await fetch("/api/coach/quote", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          heroTitle: titleStr,
-          goals: goals,
-          stats: {
-            xp,
-            streak: 0
-          }
-        })
-      });
-      const data = await res.json();
-      if (data.quote) {
-        setShareQuote(data.quote);
-      } else {
-        setShareQuote("운명의 속삭임이 닿지 않았습니다. 다시 시도해주세요.");
+      // Calculate current streak for the client-side generator
+      let currentStreak = 0;
+      for (let i = 0; i < 365; i++) {
+        const k = todayKey(-i);
+        const dq = days[k]?.quests || [];
+        if (dq.some((q) => q.done)) currentStreak++;
+        else if (i === 0) continue;
+        else break;
       }
+
+      const quote = getPoeticQuote(titleStr, goals, xp, currentStreak);
+      setShareQuote(quote);
+      await storageHelper.set(cachedQuoteKey, quote);
     } catch (e) {
-      setShareQuote(`마나 부족: 예언을 수신할 수 없습니다.`);
+      setShareQuote(`수련의 룬을 해독하는 과정에 정체가 발생했습니다.`);
     } finally {
       setIsShareLoading(false);
     }
@@ -2046,7 +2392,7 @@ export default function DailyQuestWOD() {
                   <div className="p-4 rounded-2xl border-l-4 border-l-[#6FA8DC] bg-gradient-to-br from-[#1C2130] to-[#141824] flex gap-4 items-center shadow-lg">
                     <div className="text-3xl shrink-0">🧑🏫</div>
                     <div className="text-sm italic text-[#EDEAE0] opacity-90">
-                      "{todayEntry.coachNote}"
+                      "{renderTextWithLinks(todayEntry.coachNote)}"
                     </div>
                   </div>
                 )}
@@ -2091,7 +2437,18 @@ export default function DailyQuestWOD() {
                     </div>
                   ) : (
                     <div className="flex flex-col gap-3">
-                      {[...todayQuests].sort((a, b) => {
+                      {(() => {
+                        const pendingQuests = todayQuests.filter(q => !q.done);
+                    const completedQuests = todayQuests.filter(q => q.done);
+
+                    const sortQuests = (list: Quest[]) => {
+                      return [...list].sort((a, b) => {
+                        // 진행 중인 퀘스트가 있다면 최상단으로 우선 배치
+                        if (activeQuest !== null) {
+                          if (a.id === activeQuest) return -1;
+                          if (b.id === activeQuest) return 1;
+                        }
+
                         if (shuffleSeed === 0) {
                           const gA = goals.find(g => g.id === a.goalId);
                           const gB = goals.find(g => g.id === b.goalId);
@@ -2104,235 +2461,249 @@ export default function DailyQuestWOD() {
                         const hashA = ((a.id.charCodeAt(0) + a.id.charCodeAt(1)) * shuffleSeed) % 100;
                         const hashB = ((b.id.charCodeAt(0) + b.id.charCodeAt(1)) * shuffleSeed) % 100;
                         return hashA - hashB;
-                      }).map((q) => {
-                        const isDone = q.done;
-                        const isActive = activeQuest === q.id;
-                        return (
-                          <div key={q.id} className="rounded-2xl p-4 transition-all relative"
-                            style={{
-                              background: "linear-gradient(145deg, #1C2130, #141824)",
-                              border: isActive ? "2px solid #E8B44C" : isDone ? "2px solid #7BC98F" : "1px solid #2E3650",
-                              boxShadow: isActive ? "0 0 15px rgba(232,180,76,0.3)" : "none",
-                              opacity: isDone ? 0.6 : 1
-                            }}>
-                            {editingId === q.id ? (
-                              /* Edit Mode */
-                              <div>
-                                <input value={editName} onChange={(e) => setEditName(e.target.value)}
-                                  className="w-full px-3 py-2 rounded-lg text-sm mb-2 bg-[#0C0F16] text-[#EDEAE0] border border-[#2E3650]" />
-                                <div className="text-[10px] text-[#7BC98F] mb-2">
-                                  {editReason !== "직접 수정한 퀘스트" && <span>💡 {editReason}</span>}
-                                </div>
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <input 
-                                    type="text" 
-                                    pattern="\d*"
-                                    inputMode="numeric"
-                                    value={editMin} 
-                                    onChange={(e) => {
-                                      const val = e.target.value.replace(/[^0-9]/g, '');
-                                      setEditMin(val);
-                                    }}
-                                    className="w-20 px-3 py-2 rounded-lg text-sm mono text-center bg-[#0C0F16] text-[#EDEAE0] border border-[#2E3650]" 
-                                  />
-                                  <span className="text-xs text-[#8B93A7]">분</span>
-                                  <button onClick={() => suggestEdit(q)} disabled={generating} className="ml-1 px-3 py-2 rounded-lg text-xs font-bold bg-[#6FA8DC] text-[#0C0F16] disabled:opacity-50">
-                                    ✨ 가이드 추천 (무료)
-                                  </button>
-                                  <div className="flex-1" />
-                                  <button onClick={saveEdit} className="px-3 py-2 rounded-lg text-xs font-bold bg-[#E8B44C] text-[#1A1408]">
-                                    저장 (-{COST.EDIT}P)
-                                  </button>
-                                  <button onClick={() => setEditingId(null)} className="px-3 py-2 rounded-lg text-xs text-[#8B93A7] border border-[#2E3650]">
-                                    취소
-                                  </button>
-                                </div>
-                              </div>
-                            ) : isActive ? (
-                              /* Active Timer/Scene view directly in the card */
-                              <div className="w-full flex flex-col items-center relative p-1">
-                                <div className="absolute top-0 right-0 text-xs text-[#7BC98F] font-bold animate-pulse flex items-center gap-1">
-                                  <span className={`w-1.5 h-1.5 rounded-full ${remaining <= 0 ? "bg-[#7BC98F]" : running ? "bg-[#7BC98F]" : "bg-[#E07A6B]"}`}></span>
-                                  {remaining <= 0 ? "수련 완료 🎉" : running ? "수행 중" : "일시정지"}
-                                </div>
-                                <div className="text-xs text-[#8B93A7] font-bold uppercase tracking-widest self-start mb-4">
-                                  {remaining <= 0 ? "🔔 완료된 수련이 있습니다" : "진행 중인 퀘스트"}
-                                </div>
+                      });
+                    };
 
-                                {(() => {
-                                  const total = q.minutes * 60;
-                                  const prog = total > 0 ? Math.min(1, 1 - remaining / total) : 0;
-                                  const act = actionOf(q);
-                                  const enemies = ["👾", "🐗", "🧟", "🐺", "💀", "🐲"];
-                                  const enemy = enemies[q.id.charCodeAt(2) % enemies.length];
-                                  const houseStages = ["🧱", "🛖", "🏠", "🏰"];
-                                  const house = houseStages[Math.min(3, Math.floor(prog * 4))];
-                                  const SCENE: Record<string, any> = {
-                                    battle: { target: enemy, tool: "🗡️", pop: "타격!",  charAnim: "lunge 0.9s", targetAnim: "shake 0.9s", hp: true },
-                                    mine:   { target: "🪨",  tool: "⛏️", pop: "+💎",   charAnim: "bob 1s",     targetAnim: "shake 0.9s" },
-                                    build:  { target: house, tool: "🔨", pop: "+🧱",   charAnim: "bob 1s",     targetAnim: "none" },
-                                    study:  { target: "📖",  tool: "✒️", pop: "+✨",   charAnim: "bob 1s",     targetAnim: "bob 1.4s" },
-                                    train:  { target: "🏋️", tool: "🥊", pop: "+💪",   charAnim: "lunge 0.9s", targetAnim: "shake 0.9s" },
-                                    rest:   { target: "🔥",  tool: null,  pop: "♨️",    charAnim: "bob 2s",     targetAnim: "shake 1.6s", rest: true },
-                                  };
-                                  const sc = SCENE[act] || SCENE.battle;
-                                  const label = `${ACTIONS[act]?.label || "수련"} 중`;
-                                  const play_ = running ? "running" : "paused";
-                                  return (
-                                    <div className="w-full flex flex-col items-center">
-                                      {/* RPG Scene Graphic */}
-                                      <div className="flex items-end justify-center gap-8 md:gap-12 mb-6 mt-2 min-h-[80px]">
-                                        <div className="w-16 h-16 filter drop-shadow-[0_0_15px_rgba(255,255,255,0.2)] shrink-0 select-none">
-                                          <PixelHero tier={getHeroTier(info.level)} gender={gender} style={{ animation: `${sc.charAnim} ease-in-out infinite`, animationPlayState: play_ }} className="w-full h-full" />
+                    const pendingSorted = sortQuests(pendingQuests);
+                    const completedSorted = sortQuests(completedQuests);
+
+                    const renderQuestCard = (q: Quest) => {
+                      const isDone = q.done;
+                      const isActive = activeQuest === q.id;
+                      return (
+                        <div key={q.id} className={`rounded-2xl p-4 transition-all relative ${isActive ? "animate-pulse" : ""}`}
+                          style={{
+                            background: "linear-gradient(145deg, #1C2130, #141824)",
+                            border: isActive ? "2px solid #E8B44C" : isDone ? "2px solid #7BC98F" : "1px solid #2E3650",
+                            boxShadow: isActive ? "0 0 25px rgba(232,180,76,0.5)" : "none",
+                            opacity: isDone ? 0.6 : 1
+                          }}>
+                          {isActive ? (
+                            /* Active Timer/Scene view directly in the card */
+                            <div className="w-full flex flex-col items-center relative p-1">
+                              <div className="absolute top-0 right-0 text-xs text-[#7BC98F] font-bold animate-pulse flex items-center gap-1">
+                                <span className={`w-1.5 h-1.5 rounded-full ${remaining <= 0 ? "bg-[#7BC98F]" : running ? "bg-[#7BC98F]" : "bg-[#E07A6B]"}`}></span>
+                                {remaining <= 0 ? "수련 완료 🎉" : running ? "수행 중" : "일시정지"}
+                              </div>
+                              <div className="text-xs text-[#8B93A7] font-bold uppercase tracking-widest self-start mb-4">
+                                {remaining <= 0 ? "🔔 완료된 수련이 있습니다" : "진행 중인 퀘스트"}
+                              </div>
+
+                              {(() => {
+                                const total = q.minutes * 60;
+                                const prog = total > 0 ? Math.min(1, 1 - remaining / total) : 0;
+                                const act = actionOf(q);
+                                const enemies = ["👾", "🐗", "🧟", "🐺", "💀", "🐲"];
+                                const enemy = enemies[q.id.charCodeAt(2) % enemies.length];
+                                const houseStages = ["🧱", "🛖", "🏠", "🏰"];
+                                const house = houseStages[Math.min(3, Math.floor(prog * 4))];
+                                const SCENE: Record<string, any> = {
+                                  battle: { target: enemy, tool: "🗡️", pop: "타격!",  charAnim: "lunge 0.9s", targetAnim: "shake 0.9s", hp: true },
+                                  mine:   { target: "🪨",  tool: "⛏️", pop: "+💎",   charAnim: "bob 1s",     targetAnim: "shake 0.9s" },
+                                  build:  { target: house, tool: "🔨", pop: "+🧱",   charAnim: "bob 1s",     targetAnim: "none" },
+                                  study:  { target: "📖",  tool: "✒️", pop: "+✨",   charAnim: "bob 1s",     targetAnim: "bob 1.4s" },
+                                  train:  { target: "🏋️", tool: "🥊", pop: "+💪",   charAnim: "lunge 0.9s", targetAnim: "shake 0.9s" },
+                                  rest:   { target: "🔥",  tool: null,  pop: "♨️",    charAnim: "bob 2s",     targetAnim: "shake 1.6s", rest: true },
+                                };
+                                const sc = SCENE[act] || SCENE.battle;
+                                const label = `${ACTIONS[act]?.label || "수련"} 중`;
+                                const play_ = running ? "running" : "paused";
+                                return (
+                                  <div className="w-full flex flex-col items-center">
+                                    {/* RPG Scene Graphic */}
+                                    <div className="flex items-end justify-center gap-4 sm:gap-8 md:gap-12 mb-6 mt-2 min-h-[80px]">
+                                      <div className="w-14 h-14 sm:w-16 sm:h-16 filter drop-shadow-[0_0_15px_rgba(255,255,255,0.2)] shrink-0 select-none">
+                                        <PixelHero tier={getHeroTier(info.level)} gender={gender} style={{ animation: `${sc.charAnim} ease-in-out infinite`, animationPlayState: play_ }} className="w-full h-full" />
+                                      </div>
+                                      {sc.tool && (
+                                        <div style={{ fontSize: 28, marginLeft: -30, marginBottom: 10, transformOrigin: "bottom left", animation: "swing 0.7s ease-in-out infinite", animationPlayState: play_ }} className="shrink-0 select-none">
+                                          {sc.tool}
                                         </div>
-                                        {sc.tool && (
-                                          <div style={{ fontSize: 32, marginLeft: -40, marginBottom: 15, transformOrigin: "bottom left", animation: "swing 0.7s ease-in-out infinite", animationPlayState: play_ }} className="shrink-0 select-none">
-                                            {sc.tool}
+                                      )}
+                                      <div style={{ position: "relative" }} className="shrink-0 select-none">
+                                        {running && (
+                                          <div style={{ position: "absolute", top: -28, left: "50%", transform: "translateX(-50%)", fontSize: 11, fontWeight: 700, color: "#E8B44C", whiteSpace: "nowrap", animation: "pop 1.2s ease-out infinite" }}>
+                                            {sc.pop}
                                           </div>
                                         )}
-                                        <div style={{ position: "relative" }} className="shrink-0 select-none">
-                                          {running && (
-                                            <div style={{ position: "absolute", top: -28, left: "50%", transform: "translateX(-50%)", fontSize: 11, fontWeight: 700, color: "#E8B44C", whiteSpace: "nowrap", animation: "pop 1.2s ease-out infinite" }}>
-                                              {sc.pop}
-                                            </div>
-                                          )}
-                                          <div style={{ fontSize: 56, animation: sc.targetAnim === "none" ? "none" : `${sc.targetAnim} ease-in-out infinite`, animationPlayState: play_ }} className="filter drop-shadow-[0_0_15px_rgba(232,180,76,0.3)]">
-                                            {sc.target}
-                                          </div>
+                                        <div style={{ fontSize: 56, animation: sc.targetAnim === "none" ? "none" : `${sc.targetAnim} ease-in-out infinite`, animationPlayState: play_ }} className="filter drop-shadow-[0_0_15px_rgba(232,180,76,0.3)]">
+                                          {sc.target}
                                         </div>
                                       </div>
+                                    </div>
 
-                                      <div className="w-full max-w-md flex flex-col items-center">
-                                        <div className="text-center mb-3">
-                                          <h2 className="text-lg md:text-xl font-bold mb-1 tracking-tight text-[#EDEAE0]">{q.name}</h2>
-                                          <p className="text-xs text-[#8B93A7]">
-                                            {label} · {goalNameOf(q.goalId)} · {
-                                              remaining <= 0 ? (
-                                                <span className="text-[#7BC98F] font-bold">🎉 수련 완료! 완수 보상을 수령하십시오!</span>
-                                              ) : (
-                                                sc.hp ? `몬스터 HP ${Math.round((1 - prog) * 100)}%` : sc.rest ? `회복도 ${Math.round(prog * 100)}%` : `진행도 ${Math.round(prog * 100)}%`
-                                              )
-                                            }
-                                          </p>
-                                        </div>
-
-                                        {/* Huge Timer */}
-                                        <div className={`text-center mono text-4xl md:text-5xl font-bold text-[#E8B44C] mb-4 ${remaining <= 0 ? "animate-bounce" : ""}`}>
-                                          {fmt(remaining)}
-                                        </div>
-
-                                        {/* Progress Bar */}
-                                        <div className="h-2 w-full bg-[#12151F] border border-[#2E3650] rounded-full mb-6 relative overflow-hidden">
-                                          <div className="h-full rounded-full transition-all duration-1000"
-                                            style={{
-                                              width: `${Math.round(prog * 100)}%`,
-                                              background: sc.hp ? "linear-gradient(90deg, #E07A6B, #FF9E9E)" : "linear-gradient(90deg, #8A6B2E, #E8B44C)",
-                                              boxShadow: "0 0 10px rgba(232,180,76,0.5)"
-                                            }} />
-                                        </div>
-
-                                        {/* Controls */}
-                                        {remaining <= 0 ? (
-                                          <div className="flex gap-2 w-full flex-wrap sm:flex-nowrap">
-                                            <button onClick={() => startTimer(q)}
-                                              className="flex-1 py-2 px-3 bg-[#1C2130] border border-[#E8B44C] rounded-xl font-bold text-[#E8B44C] hover:bg-[#E8B44C]/10 transition-colors text-xs flex items-center justify-center gap-1">
-                                              <span>🔄</span> 다시시작
-                                            </button>
-                                            <button onClick={() => setTimerSoundOn(!timerSoundOn)}
-                                              className="flex-1 py-2 px-3 bg-[#1C2130] border border-[#2E3650] rounded-xl font-bold text-[#6FA8DC] hover:bg-[#232A3D] transition-colors text-xs">
-                                              {timerSoundOn ? "작업음 끄기" : "작업음 켜기"}
-                                            </button>
-                                            <button onClick={() => completeQuest(q.id)}
-                                              className="flex-1 py-2 px-3 bg-[#7BC98F] text-[#0E1A12] rounded-xl font-bold hover:bg-[#8CDAA0] transition-all shadow-[0_0_15px_rgba(123,201,143,0.5)] text-xs animate-pulse">
-                                              완료
-                                            </button>
-                                            <button onClick={stopTimer}
-                                              className="px-3 py-2 border border-[#E07A6B]/30 bg-transparent text-[#E07A6B] hover:bg-[#E07A6B]/10 rounded-xl transition-all text-xs">
-                                              중단
-                                            </button>
-                                          </div>
-                                        ) : (
-                                          <div className="flex gap-2 w-full flex-wrap sm:flex-nowrap">
-                                            <button onClick={toggleTimer}
-                                              className="flex-1 py-2 px-3 bg-[#1C2130] border border-[#2E3650] rounded-xl font-bold text-[#E07A6B] hover:bg-[#232A3D] transition-colors text-xs">
-                                              {running ? "일시정지" : "재개"}
-                                            </button>
-                                            <button onClick={() => setTimerSoundOn(!timerSoundOn)}
-                                              className="flex-1 py-2 px-3 bg-[#1C2130] border border-[#2E3650] rounded-xl font-bold text-[#6FA8DC] hover:bg-[#232A3D] transition-colors text-xs">
-                                              {timerSoundOn ? "작업음 끄기" : "작업음 켜기"}
-                                            </button>
-                                            <button onClick={() => completeQuest(q.id)}
-                                              className="flex-1 py-2 px-3 bg-[#7BC98F] text-[#0E1A12] rounded-xl font-bold hover:brightness-110 transition-all shadow-[0_0_15px_rgba(123,201,143,0.3)] text-xs">
-                                              즉시 완료
-                                            </button>
-                                            <button onClick={stopTimer}
-                                              className="px-3 py-2 border border-[#2E3650] bg-transparent text-[#8B93A7] hover:text-[#EDEAE0] rounded-xl transition-colors text-xs">
-                                              중단
-                                            </button>
-                                          </div>
-                                        )}
+                                    <div className="w-full max-w-md flex flex-col items-center">
+                                      <div className="text-center mb-3">
+                                        <h2 className="text-lg md:text-xl font-bold mb-1 tracking-tight text-[#EDEAE0]">{q.name}</h2>
+                                        <p className="text-xs text-[#8B93A7]">
+                                          {label} · {goalNameOf(q.goalId)} · {
+                                            remaining <= 0 ? (
+                                              <span className="text-[#7BC98F] font-bold">🎉 수련 완료! 완수 보상을 수령하십시오!</span>
+                                            ) : (
+                                              sc.hp ? `몬스터 HP ${Math.round((1 - prog) * 100)}%` : sc.rest ? `회복도 ${Math.round(prog * 100)}%` : `진행도 ${Math.round(prog * 100)}%`
+                                            )
+                                          }
+                                        </p>
                                       </div>
+
+                                      {/* Huge Timer */}
+                                      <div className={`text-center mono text-4xl md:text-5xl font-bold text-[#E8B44C] mb-4 ${remaining <= 0 ? "animate-bounce" : ""}`}>
+                                        {fmt(remaining)}
+                                      </div>
+
+                                      {/* Progress Bar */}
+                                      <div className="h-2 w-full bg-[#12151F] border border-[#2E3650] rounded-full mb-6 relative overflow-hidden">
+                                        <div className="h-full rounded-full transition-all duration-1000"
+                                          style={{
+                                            width: `${Math.round(prog * 100)}%`,
+                                            background: sc.hp ? "linear-gradient(90deg, #E07A6B, #FF9E9E)" : "linear-gradient(90deg, #8A6B2E, #E8B44C)",
+                                            boxShadow: "0 0 10px rgba(232,180,76,0.5)"
+                                          }} />
+                                      </div>
+
+                                      {/* Controls */}
+                                      {remaining <= 0 ? (
+                                        <div className="flex gap-2 w-full flex-wrap sm:flex-nowrap">
+                                          <button onClick={() => startTimer(q)}
+                                            className="flex-1 py-2 px-3 bg-[#1C2130] border border-[#E8B44C] rounded-xl font-bold text-[#E8B44C] hover:bg-[#E8B44C]/10 transition-colors text-xs flex items-center justify-center gap-1">
+                                            <span>🔄</span> 다시시작
+                                          </button>
+                                          <button onClick={() => setTimerSoundOn(!timerSoundOn)}
+                                            className="flex-1 py-2 px-3 bg-[#1C2130] border border-[#2E3650] rounded-xl font-bold text-[#6FA8DC] hover:bg-[#232A3D] transition-colors text-xs">
+                                            {timerSoundOn ? "작업음 끄기" : "작업음 켜기"}
+                                          </button>
+                                          <button onClick={() => completeQuest(q.id)}
+                                            className="flex-1 py-2 px-3 bg-[#7BC98F] text-[#0E1A12] rounded-xl font-bold hover:bg-[#8CDAA0] transition-all shadow-[0_0_15px_rgba(123,201,143,0.5)] text-xs animate-pulse">
+                                            완료
+                                          </button>
+                                          <button onClick={stopTimer}
+                                            className="px-3 py-2 border border-[#E07A6B]/30 bg-transparent text-[#E07A6B] hover:bg-[#E07A6B]/10 rounded-xl transition-all text-xs">
+                                            중단
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <div className="flex gap-2 w-full flex-wrap sm:flex-nowrap">
+                                          <button onClick={toggleTimer}
+                                            className="flex-1 py-2 px-3 bg-[#1C2130] border border-[#2E3650] rounded-xl font-bold text-[#E07A6B] hover:bg-[#232A3D] transition-colors text-xs">
+                                            {running ? "일시정지" : "재개"}
+                                          </button>
+                                          <button onClick={() => setTimerSoundOn(!timerSoundOn)}
+                                            className="flex-1 py-2 px-3 bg-[#1C2130] border border-[#2E3650] rounded-xl font-bold text-[#6FA8DC] hover:bg-[#232A3D] transition-colors text-xs">
+                                            {timerSoundOn ? "작업음 끄기" : "작업음 켜기"}
+                                          </button>
+                                          <button onClick={() => completeQuest(q.id)}
+                                            className="flex-1 py-2 px-3 bg-[#7BC98F] text-[#0E1A12] rounded-xl font-bold hover:brightness-110 transition-all shadow-[0_0_15px_rgba(123,201,143,0.3)] text-xs">
+                                            즉시 완료
+                                          </button>
+                                          <button onClick={stopTimer}
+                                            className="px-3 py-2 border border-[#2E3650] bg-transparent text-[#8B93A7] hover:text-[#EDEAE0] rounded-xl transition-colors text-xs">
+                                            중단
+                                          </button>
+                                        </div>
+                                      )}
                                     </div>
-                                  );
-                                })()}
-                              </div>
-                            ) : (
-                              /* Normal View */
-                              <div>
-                                {isDone && <div className="absolute top-2 right-4 text-[#7BC98F] font-bold text-xs">DONE</div>}
-                                <div className="flex items-center gap-4">
-                                  <div className="w-10 h-10 rounded-lg bg-[#0C0F16] border border-[#2E3650] flex items-center justify-center text-xl shrink-0">
-                                    {ACTIONS[actionOf(q)]?.icon || "⚔️"}
                                   </div>
-                                  <div className="flex-1 min-w-0">
-                                    <div className="text-sm font-bold break-words whitespace-normal text-[#EDEAE0]" style={{ textDecoration: isDone ? "line-through" : "none", wordBreak: 'keep-all' }}>
-                                      {q.name}
-                                    </div>
-                                    <div className="text-[10px] text-[#8B93A7] mono mt-1">
-                                      {ACTIONS[actionOf(q)]?.label || "수련"} · {goalNameOf(q.goalId)} · {q.minutes} MIN · +{q.minutes} XP · +{REWARD.QUEST}P
-                                    </div>
-                                  </div>
-                                  {!isDone && (
-                                    <div className="flex gap-2 shrink-0">
-                                      <button onClick={() => {
-                                        if (activeQuest !== null) {
-                                          showToast("⚠️ 이미 수행 중인 다른 퀘스트가 있습니다! 진행 중인 퀘스트를 먼저 중단하거나 완료해 주세요.", 3500);
-                                          play("hit");
-                                          return;
-                                        }
-                                        startTimer(q);
-                                      }}
-                                        className="px-3 py-2 rounded-xl text-xs font-bold transition-all border"
-                                        style={{
-                                          background: isActive ? "#E8B44C" : "#1C2130",
-                                          color: isActive ? "#1A1408" : "#E8B44C",
-                                          borderColor: isActive ? "#E8B44C" : "#2E3650"
-                                        }}>
-                                        {isActive ? "수련 중" : "▶ 시작"}
-                                      </button>
-                                      <button onClick={() => completeQuest(q.id)}
-                                        className="px-3 py-2 rounded-xl text-xs font-bold bg-[#7BC98F] text-[#0E1A12] hover:brightness-110 transition-all">
-                                        완료
-                                      </button>
-                                    </div>
-                                  )}
+                                );
+                              })()}
+                            </div>
+                          ) : (
+                            /* Normal View */
+                            <div>
+                              {isDone && <div className="absolute top-2 right-4 text-[#7BC98F] font-bold text-xs">DONE</div>}
+                              <div className="flex items-center gap-4">
+                                <div className="w-10 h-10 rounded-lg bg-[#0C0F16] border border-[#2E3650] flex items-center justify-center text-xl shrink-0">
+                                  {ACTIONS[actionOf(q)]?.icon || "⚔️"}
                                 </div>
-                                {q.reason && <div className="text-xs mt-3 pt-3 border-t border-[#2E3650] text-[#8B93A7] italic">"왜?: {q.reason}"</div>}
+                                <div className="flex-1 min-w-0">
+                                  <div className="text-sm font-bold break-words whitespace-normal text-[#EDEAE0]" style={{ textDecoration: isDone ? "line-through" : "none", wordBreak: 'keep-all' }}>
+                                    {renderTextWithLinks(q.name)}
+                                  </div>
+                                  <div className="text-[10px] text-[#8B93A7] mono mt-1">
+                                    {ACTIONS[actionOf(q)]?.label || "수련"} · {goalNameOf(q.goalId)} · {q.minutes} MIN · +{q.minutes} XP · +{REWARD.QUEST}P
+                                  </div>
+                                </div>
                                 {!isDone && (
-                                  <div className="flex gap-3 mt-2 pl-14">
-                                    <button onClick={() => startEdit(q)} className="text-xs text-[#6FA8DC] hover:underline bg-none border-none p-0">
-                                      변경 (-{COST.EDIT}P)
+                                  <div className="flex gap-2 shrink-0">
+                                    <button onClick={() => {
+                                      if (activeQuest !== null && activeQuest !== q.id) {
+                                        setPendingStartQuest(q);
+                                        setShowQuestTransitionModal(true);
+                                        play("click");
+                                        return;
+                                      }
+                                      startTimer(q);
+                                    }}
+                                      className="px-3 py-2 rounded-xl text-xs font-bold transition-all border"
+                                      style={{
+                                        background: isActive ? "#E8B44C" : "#1C2130",
+                                        color: isActive ? "#1A1408" : "#E8B44C",
+                                        borderColor: isActive ? "#E8B44C" : "#2E3650"
+                                      }}>
+                                      {isActive ? "수련 중" : "▶ 시작"}
                                     </button>
-                                    <button onClick={() => deleteQuest(q.id)} className="text-xs text-[#E07A6B] hover:underline bg-none border-none p-0">
-                                      삭제 (-{COST.DELETE}P)
+                                    <button onClick={() => completeQuest(q.id)}
+                                      className="px-3 py-2 rounded-xl text-xs font-bold bg-[#7BC98F] text-[#0E1A12] hover:brightness-110 transition-all">
+                                      완료
                                     </button>
                                   </div>
                                 )}
                               </div>
+                              {q.reason && <div className="text-xs mt-3 pt-3 border-t border-[#2E3650] text-[#8B93A7] italic whitespace-pre-wrap">왜?: {renderTextWithLinks(q.reason)}</div>}
+                              {!isDone && (
+                                <div className="flex gap-3 mt-2 pl-4 sm:pl-14">
+                                  <button onClick={() => deleteQuest(q.id)} className="text-xs text-[#E07A6B] hover:underline bg-none border-none p-0">
+                                    삭제 (-{COST.DELETE}P)
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    };
+
+                    return (
+                      <div className="flex flex-col gap-3">
+                        {/* 수행하지 못한 퀘스트 상단 배치 */}
+                        {pendingSorted.length > 0 ? (
+                          pendingSorted.map(renderQuestCard)
+                        ) : (
+                          completedSorted.length === 0 && (
+                            <div className="text-sm text-[#8B93A7] italic p-4 text-center">오늘 등록된 퀘스트가 없습니다.</div>
+                          )
+                        )}
+
+                        {/* 완수한 퀘스트는 아래에 그룹핑 & 접고 펼치기 */}
+                        {completedSorted.length > 0 && (
+                          <div className="mt-4 border-t border-[#2E3650]/50 pt-4">
+                            <button
+                              onClick={() => {
+                                setShowCompletedQuests(!showCompletedQuests);
+                                play("click");
+                              }}
+                              className="w-full flex items-center justify-between p-3.5 rounded-2xl bg-[#1C2130]/40 border border-[#2E3650]/50 text-[#EDEAE0] hover:bg-[#1C2130]/60 hover:border-[#7BC98F]/30 transition-all cursor-pointer text-xs font-bold"
+                            >
+                              <div className="flex items-center gap-2">
+                                <span>✅ 오늘의 완수 수련</span>
+                                <span className="mono bg-[#7BC98F]/10 text-[#7BC98F] px-2 py-0.5 rounded-full text-[10px]">
+                                  {completedSorted.length}개 완료
+                                </span>
+                              </div>
+                              <span className="text-[#8B93A7] transition-transform duration-300 shrink-0" style={{ transform: showCompletedQuests ? "rotate(180deg)" : "rotate(0deg)" }}>
+                                ▼
+                              </span>
+                            </button>
+
+                            {showCompletedQuests && (
+                              <div className="flex flex-col gap-3 mt-3 animate-fadeIn">
+                                {completedSorted.map(renderQuestCard)}
+                              </div>
                             )}
                           </div>
-                        );
-                      })}
+                        )}
+                      </div>
+                    );
+                  })()}
 
                       {/* 퀘스트 추가 & WOD 재생성 */}
                       {showAdd ? (
@@ -2354,7 +2725,7 @@ export default function DailyQuestWOD() {
                             <select value={addGoalId} onChange={(e) => setAddGoalId(e.target.value)}
                               className="w-full px-3 py-2 rounded-lg text-sm bg-[#0C0F16] text-[#EDEAE0] border border-[#2E3650] overflow-hidden text-ellipsis whitespace-nowrap">
                               <option value="">어떤 목표의 퀘스트를 추가할까요? (목표 선택)</option>
-                              {goals.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+                              {goals.filter(g => g.status !== "completed" && g.status !== "failed").map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
                             </select>
                           </div>
                           <input value={addName} onChange={(e) => setAddName(e.target.value)} placeholder="수기로 추가하려면 직접 입력하세요 (선택)"
@@ -2400,7 +2771,7 @@ export default function DailyQuestWOD() {
                             </button>
                             <button onClick={regenWOD}
                               className="flex-1 py-3.5 rounded-xl text-xs font-bold border border-[#2E3650] text-[#8B93A7] hover:bg-[#1C2130] transition-colors">
-                              🔄 WOD 재생성 (-{COST.REGEN}P)
+                              🔄 WOD 재생성 (-{COST.REGEN}P) [오늘 {todayEntry?.regenCount || 0}/2]
                             </button>
                           </div>
                         )
@@ -2534,7 +2905,7 @@ export default function DailyQuestWOD() {
               
               <div className="text-sm font-bold text-[#7BC98F] mt-1">📍 {getTown(heroes.length)}</div>
               
-              <div className="w-full w-48 md:w-64 h-2 bg-[#0C0F16] rounded-full mt-1 overflow-hidden relative">
+              <div className="w-full max-w-[12rem] md:max-w-[16rem] h-2 bg-[#0C0F16] rounded-full mt-1 overflow-hidden relative">
                 <div className="h-full rounded-full bg-gradient-to-r from-[#8A6B2E] to-[#E8B44C]" style={{ width: `${Math.round(info.progress * 100)}%`, transition: "width 0.6s" }}></div>
               </div>
             </div>
@@ -2599,7 +2970,7 @@ export default function DailyQuestWOD() {
                 { key: "stats", label: "📊 성장 기록" },
                 { key: "collection", label: "💎 모음집" },
                 { key: "goals", label: "📜 목표 관리" },
-                { key: "heroes", label: "👑 영웅의 전당" }
+                { key: "heroes", label: "👑 명예의 전당" }
               ].map((item) => (
                 <button key={item.key} onClick={() => setTab(item.key)}
                   className={`w-full py-3 px-4 rounded-xl font-bold text-left flex items-center justify-between transition-all`}
@@ -2622,35 +2993,7 @@ export default function DailyQuestWOD() {
               ))}
             </div>
 
-            <div className="border-t border-[#2E3650] pt-4">
-              <div className="text-[10px] uppercase text-[#8B93A7] tracking-widest font-bold mb-3 px-2">진행 중인 목표</div>
-              <div className="space-y-3 px-2">
-                {goals.length === 0 ? (
-                  <div className="text-xs text-[#8B93A7] italic">등록된 목표가 없습니다.</div>
-                ) : (
-                  goals.map((g) => {
-                    const d = dday(g.deadline);
-                    const max = Math.max(...goalTotals.map((x) => x.min), 1);
-                    const pct = Math.min(100, Math.round((totalMinutesOf(g.id) / max) * 100));
-                    return (
-                      <div key={g.id} className="space-y-1">
-                        <div className="flex justify-between text-xs">
-                          <span className="truncate font-semibold text-[#EDEAE0]">{g.name}</span>
-                          {d !== null && (
-                            <span className="font-bold shrink-0 text-[#E07A6B]" style={{ color: d <= 7 ? "#E07A6B" : "#8B93A7" }}>
-                              D-{d}
-                            </span>
-                          )}
-                        </div>
-                        <div className="h-1.5 w-full bg-[#0C0F16] rounded-full overflow-hidden">
-                          <div className="h-full rounded-full" style={{ width: `${pct}%`, background: g.color || "#6FA8DC" }}></div>
-                        </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
+
 
 
 
@@ -2694,9 +3037,9 @@ export default function DailyQuestWOD() {
                   </div>
                 )}
                 
-                <div className="rounded-2xl p-6 bg-[#12151F] border border-[#2E3650]" style={{ boxShadow: "0 0 20px rgba(232, 180, 76, 0.05)" }}>
+                <div className="rounded-2xl p-4 sm:p-6 bg-[#12151F] border border-[#2E3650]" style={{ boxShadow: "0 0 20px rgba(232, 180, 76, 0.05)" }}>
                   <div className="disp text-lg mb-4 text-[#E8B44C] tracking-wide uppercase font-bold italic">📊 최근 7일 수행 통계</div>
-                  <div className="flex items-end gap-1 md:gap-3 pt-6 pb-2 px-1 md:px-2" style={{ height: 180 }}>
+                  <div className="flex items-end gap-1 md:gap-3 pt-6 pb-2 px-0.5 sm:px-2" style={{ height: 180 }}>
                     {week.map((d, i) => {
                       const rate = d.total > 0 ? d.done / d.total : 0;
                       return (
@@ -2717,55 +3060,178 @@ export default function DailyQuestWOD() {
                   </div>
                 </div>
 
-                {/* 목표별 진행 상황 */}
+                {/* 목표별 진행 상황 (원형 비중 그래프 & DD:HH:MM 시간 표시) */}
                 <div className="rounded-2xl p-6 bg-[#12151F] border border-[#2E3650]">
-                  <div className="disp text-lg mb-4 text-[#E8B44C] tracking-wide uppercase font-bold italic">🎯 목표별 누적 단련 시간</div>
+                  <div className="disp text-lg mb-6 text-[#E8B44C] tracking-wide uppercase font-bold italic">🎯 목표별 누적 단련 시간 비중</div>
                   {goalTotals.length === 0 ? (
                     <div className="text-sm text-[#8B93A7] italic p-4 text-center">등록된 목표가 없습니다.</div>
-                  ) : (
-                    <div className="flex flex-col gap-4">
-                      {goalTotals.map((g) => {
-                        const max = Math.max(...goalTotals.map((x) => x.min), 1);
-                        const d = dday(g.deadline);
-                        const pct = Math.min(100, Math.round((g.min / max) * 100));
-                        return (
-                          <div key={g.id} className="bg-[#1C2130] p-4 rounded-xl border border-[#2E3650]">
-                            <div className="flex justify-between items-center text-sm mb-2">
-                              <span className="font-bold text-[#EDEAE0] flex items-center gap-2">
-                                <span className="w-2.5 h-2.5 rounded-full" style={{ background: g.color }}></span>
-                                {g.name}
-                                {d !== null && <span className="mono text-xs px-2 py-0.5 rounded bg-[#12151F] text-[#E07A6B] border border-[#2E3650]">D-{d}</span>}
-                              </span>
-                              <span className="mono font-bold text-[#E8B44C]">{g.min}분</span>
-                            </div>
-                            <div className="h-2.5 w-full bg-[#12151F] rounded-full overflow-hidden">
-                              <div className="h-full rounded-full" style={{ width: `${pct}%`, background: g.color, transition: "width 0.5s" }} />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                  ) : (() => {
+                    const sortedGoals = [...goalTotals].sort((a, b) => b.min - a.min);
+                    const totalMin = sortedGoals.reduce((sum, g) => sum + g.min, 0);
+                    const radius = 38;
+                    const strokeWidth = 8;
+                    const circumference = 2 * Math.PI * radius;
+                    let accumulatedPercent = 0;
+
+                    return (
+                      <div className="flex flex-col items-center gap-8">
+                        {/* 상단: 원형 그래프 */}
+                        <div className="w-full max-w-md flex flex-col items-center justify-center p-6 bg-[#1C2130]/30 rounded-2xl border border-[#2E3650]/40 relative">
+                          <svg viewBox="0 0 100 100" className="w-56 h-56 sm:w-64 sm:h-64 filter drop-shadow-[0_0_12px_rgba(0,0,0,0.5)]">
+                            {/* 백그라운드 원 */}
+                            <circle
+                              cx="50"
+                              cy="50"
+                              r={radius}
+                              fill="transparent"
+                              stroke="#12151F"
+                              strokeWidth={strokeWidth}
+                            />
+                            {totalMin === 0 ? (
+                              <circle
+                                cx="50"
+                                cy="50"
+                                r={radius}
+                                fill="transparent"
+                                stroke="#2E3650"
+                                strokeWidth={strokeWidth}
+                                strokeDasharray={circumference}
+                                strokeDashoffset={0}
+                                transform="rotate(-90 50 50)"
+                              />
+                            ) : (
+                              sortedGoals.map((g) => {
+                                const pct = g.min / totalMin;
+                                if (pct === 0) return null;
+                                const strokeLength = pct * circumference;
+                                const strokeDashoffset = -accumulatedPercent * circumference;
+                                accumulatedPercent += pct;
+
+                                return (
+                                  <circle
+                                    key={g.id}
+                                    cx="50"
+                                    cy="50"
+                                    r={radius}
+                                    fill="transparent"
+                                    stroke={g.color || "#6FA8DC"}
+                                    strokeWidth={strokeWidth}
+                                    strokeDasharray={`${strokeLength.toFixed(2)} ${circumference.toFixed(2)}`}
+                                    strokeDashoffset={strokeDashoffset.toFixed(2)}
+                                    transform="rotate(-90 50 50)"
+                                    className="transition-all duration-300 cursor-pointer hover:stroke-[10px]"
+                                    style={{ strokeLinecap: "round" }}
+                                  >
+                                    <title>{g.name}: {g.min}분 ({Math.round(pct * 100)}%)</title>
+                                  </circle>
+                                );
+                              })
+                            )}
+
+                            {/* 중앙 텍스트 정보 */}
+                            <g className="select-none">
+                              <text
+                                x="50"
+                                y="42"
+                                textAnchor="middle"
+                                className="text-[5.5px] font-bold fill-[#8B93A7] uppercase tracking-wider"
+                              >
+                                전체 단련 시간
+                              </text>
+                              <text
+                                x="50"
+                                y="54"
+                                textAnchor="middle"
+                                className="text-[9.5px] font-extrabold fill-[#EDEAE0] mono"
+                              >
+                                {totalMin.toLocaleString()}분
+                              </text>
+                              <text
+                                x="50"
+                                y="64"
+                                textAnchor="middle"
+                                className="text-[5px] font-medium fill-[#E8B44C] tracking-tight"
+                              >
+                                {(() => {
+                                  const d = Math.floor(totalMin / (24 * 60));
+                                  const h = Math.floor((totalMin % (24 * 60)) / 60);
+                                  return d > 0 ? `${d}일 ${h}시간` : `${h}시간 ${totalMin % 60}분`;
+                                })()}
+                              </text>
+                            </g>
+                          </svg>
+                        </div>
+
+                        {/* 하단: DD:HH:MM 상세 목록 */}
+                        <div className="w-full flex flex-col gap-3">
+                          {sortedGoals.map((g) => {
+                            const d = dday(g.deadline);
+                            const pct = totalMin > 0 ? Math.round((g.min / totalMin) * 100) : 0;
+                            const timeInfo = formatGoalTime(g.min);
+
+                            return (
+                              <div
+                                key={g.id}
+                                className="bg-[#1C2130] p-4 rounded-xl border border-[#2E3650] flex items-center justify-between gap-4 hover:border-[#E8B44C]/30 hover:bg-[#1C2130]/80 transition-all duration-300"
+                              >
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <div
+                                    className="w-3 h-3 rounded-full shrink-0 shadow-[0_0_8px_currentColor]"
+                                    style={{ color: g.color, backgroundColor: g.color }}
+                                  />
+                                  <div className="min-w-0">
+                                    <div className="font-bold text-[#EDEAE0] truncate text-sm flex items-center gap-2">
+                                      {g.name}
+                                      {d !== null && (
+                                        <span className="mono text-[10px] px-1.5 py-0.5 rounded bg-[#12151F] text-[#E07A6B] border border-[#2E3650]">
+                                          D-{d}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[10px] text-[#8B93A7] mt-1 flex items-center gap-1.5">
+                                      <span>투입 비중</span>
+                                      <span className="mono font-bold text-[#E8B44C] bg-[#E8B44C]/10 px-1.5 py-0.5 rounded">
+                                        {pct}%
+                                      </span>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="text-right shrink-0">
+                                  <div className="font-extrabold text-[#EDEAE0] text-sm tracking-tight">
+                                    {timeInfo.formatted}
+                                  </div>
+                                  <div className="mono text-[10px] sm:text-xs text-[#8B93A7] font-semibold mt-0.5 tracking-wider">
+                                    {timeInfo.literal}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* 수행 이력 캘린더 */}
-                <div className="rounded-2xl p-6 bg-[#12151F] border border-[#2E3650]">
-                  <div className="flex items-center justify-between mb-4">
+                <div className="rounded-2xl p-4 sm:p-6 bg-[#12151F] border border-[#2E3650]">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                     <div className="disp text-lg text-[#E8B44C] tracking-wide uppercase font-bold italic">📅 수행 이력 캘린더</div>
-                    <div className="flex items-center gap-4 bg-[#1C2130] rounded-lg px-2 py-1 border border-[#2E3650]">
-                      <button onClick={() => { if (calMonth === 0) { setCalYear(calYear - 1); setCalMonth(11); } else setCalMonth(calMonth - 1); }} className="p-1 hover:text-[#E8B44C] transition-colors">◀</button>
-                      <span className="mono font-bold w-20 text-center text-[#EDEAE0]">{calYear}.{String(calMonth + 1).padStart(2, '0')}</span>
-                      <button onClick={() => { if (calMonth === 11) { setCalYear(calYear + 1); setCalMonth(0); } else setCalMonth(calMonth + 1); }} className="p-1 hover:text-[#E8B44C] transition-colors">▶</button>
+                    <div className="flex items-center justify-between sm:justify-start gap-4 bg-[#1C2130] rounded-lg px-2.5 py-1.5 border border-[#2E3650] w-full sm:w-auto">
+                      <button onClick={() => { if (calMonth === 0) { setCalYear(calYear - 1); setCalMonth(11); } else setCalMonth(calMonth - 1); }} className="p-1 hover:text-[#E8B44C] transition-colors text-sm">◀</button>
+                      <span className="mono font-bold w-20 text-center text-[#EDEAE0] text-sm">{calYear}.{String(calMonth + 1).padStart(2, '0')}</span>
+                      <button onClick={() => { if (calMonth === 11) { setCalYear(calYear + 1); setCalMonth(0); } else setCalMonth(calMonth + 1); }} className="p-1 hover:text-[#E8B44C] transition-colors text-sm">▶</button>
                     </div>
                   </div>
                   
-                  <div className="grid grid-cols-7 gap-2 text-center mb-2">
+                  <div className="grid grid-cols-7 gap-1 sm:gap-2 text-center mb-2">
                     {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map(d => (
-                      <div key={d} className="text-[10px] text-[#8B93A7] uppercase tracking-wider font-bold">{d}</div>
+                      <div key={d} className="text-[9px] sm:text-[10px] text-[#8B93A7] uppercase tracking-wider font-bold">{d}</div>
                     ))}
                   </div>
                   
-                  <div className="grid grid-cols-7 gap-2">
+                  <div className="grid grid-cols-7 gap-1 sm:gap-2">
                     {(() => {
                       const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
                       const firstDay = new Date(calYear, calMonth, 1).getDay();
@@ -2806,7 +3272,7 @@ export default function DailyQuestWOD() {
                           <button
                             key={dateStr}
                             onClick={() => setSelectedCalDate(selectedCalDate === dateStr ? null : dateStr)}
-                            className="h-10 rounded-lg border flex items-center justify-center mono text-sm font-bold transition-all hover:opacity-80"
+                            className="h-8 sm:h-10 rounded-lg border flex items-center justify-center mono text-xs sm:text-sm font-bold transition-all hover:opacity-80"
                             style={{ background: bg, borderColor: border, color: text }}
                           >
                             {i}
@@ -2855,17 +3321,57 @@ export default function DailyQuestWOD() {
                               </div>
                             </div>
 
-                            {completed.length > 0 ? (
-                              <div className="flex flex-col gap-1.5 mt-1 border-t border-[#2E3650] pt-3">
-                                {completed.map(q => (
-                                  <div key={q.id} className="text-xs text-[#8B93A7] flex items-center gap-2">
-                                    <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{background: q.color}}></span>
-                                    <span className="font-bold text-[#EDEAE0] line-clamp-1">{q.name}</span>
-                                    <span className="opacity-70 shrink-0 mono">{q.minutes}분</span>
-                                  </div>
-                                ))}
-                              </div>
-                            ) : (
+                            {completed.length > 0 ? (() => {
+                              const completedByGoal: { [goalId: string]: { goalName: string; color: string; quests: Quest[] } } = {};
+
+                              completed.forEach(q => {
+                                const goal = goals.find(g => g.id === q.goalId);
+                                const gid = q.goalId || "unassigned";
+                                const gname = goal ? goal.name : "기타 및 삭제된 목표";
+                                const gcolor = goal ? goal.color : (q.color || "#8B93A7");
+                                
+                                if (!completedByGoal[gid]) {
+                                  completedByGoal[gid] = {
+                                    goalName: gname,
+                                    color: gcolor,
+                                    quests: []
+                                  };
+                                }
+                                completedByGoal[gid].quests.push(q);
+                              });
+
+                              return (
+                                <div className="flex flex-col gap-3 mt-1 border-t border-[#2E3650] pt-3 text-left">
+                                  {Object.entries(completedByGoal).map(([gid, group]) => {
+                                    const groupMinutes = group.quests.reduce((sum, q) => sum + q.minutes, 0);
+                                    return (
+                                      <div key={gid} className="bg-[#12151F]/60 p-3 rounded-xl border border-[#2E3650]/40">
+                                        <div className="flex items-center justify-between border-b border-[#2E3650]/30 pb-2 mb-2">
+                                          <div className="flex items-center gap-2 min-w-0">
+                                            <span className="w-2 h-2 rounded-full shrink-0 shadow-[0_0_6px_currentColor]" style={{ color: group.color, backgroundColor: group.color }}></span>
+                                            <span className="font-bold text-xs text-[#EDEAE0] truncate">{group.goalName}</span>
+                                          </div>
+                                          <span className="mono text-[10px] font-bold text-[#E8B44C] bg-[#E8B44C]/10 px-1.5 py-0.5 rounded shrink-0">
+                                            {groupMinutes}분 수련 완료
+                                          </span>
+                                        </div>
+                                        <div className="flex flex-col gap-1.5">
+                                          {group.quests.map(q => (
+                                            <div key={q.id} className="text-xs text-[#8B93A7] flex items-center justify-between pl-3 gap-2">
+                                              <div className="flex items-center gap-2 min-w-0">
+                                                <span className="text-[#8B93A7] select-none text-[10px]">●</span>
+                                                <span className="font-semibold text-[#EDEAE0] line-clamp-1">{q.name}</span>
+                                              </div>
+                                              <span className="opacity-70 shrink-0 mono text-[11px] text-[#8B93A7]">{q.minutes}분</span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              );
+                            })() : (
                               <div className="text-xs text-[#E07A6B] mt-1 opacity-70 border-t border-[#2E3650] pt-3">
                                 완료한 퀘스트가 없습니다.
                               </div>
@@ -2908,27 +3414,54 @@ export default function DailyQuestWOD() {
                     {(showAllItems ? ITEMS : ITEMS.slice(0, 28)).map((it) => {
                       const count = items[it.id] || 0;
                       const found = count > 0;
+                      const discovered = it.id in items;
                       const rc = RARITY[it.rarity].color;
+                      
+                      let borderStyle = "1px solid #2E3650";
+                      let opacityVal = 0.25;
+                      let filterStyle = "grayscale(1) brightness(0.3)";
+                      let emojiVal = "❓";
+                      let nameVal = "???";
+                      let shadowStyle = "none";
+                      
+                      if (found) {
+                        borderStyle = `1px solid ${rc}`;
+                        opacityVal = 1;
+                        filterStyle = "none";
+                        emojiVal = it.emoji;
+                        nameVal = it.name;
+                        shadowStyle = `0 0 10px ${rc}22`;
+                      } else if (discovered) {
+                        borderStyle = `1px dashed ${rc}aa`;
+                        opacityVal = 0.55;
+                        filterStyle = "grayscale(0.6) brightness(0.7)";
+                        emojiVal = it.emoji;
+                        nameVal = it.name;
+                      }
+
                       return (
                         <div key={it.id} 
                           onClick={() => found && disassemble(it.id, it.name, it.rarity)}
-                          className={`rounded-xl p-3 text-center relative transition-transform hover:scale-105 ${found ? "cursor-pointer group" : ""}`}
+                          className={`rounded-xl p-3 text-center relative transition-all ${found ? "cursor-pointer group hover:scale-105" : "select-none"}`}
                           style={{
                             background: "linear-gradient(145deg, #1C2130, #141824)",
-                            border: found ? `1px solid ${rc}` : "1px solid #2E3650",
-                            boxShadow: found ? `0 0 10px ${rc}22` : "none",
-                            opacity: found ? 1 : 0.4
+                            border: borderStyle,
+                            boxShadow: shadowStyle,
+                            opacity: opacityVal
                           }}>
-                          {count > 1 && (
+                          {found && count > 1 && (
                             <div className="mono absolute top-2 right-2 text-xs font-bold text-[#E8B44C]" style={{ color: rc }}>x{count}</div>
                           )}
-                          <div className="my-2 select-none" style={{ fontSize: 36, filter: found ? "none" : "grayscale(1) brightness(0.3)" }}>
-                            {found ? it.emoji : "❓"}
+                          {!found && discovered && (
+                            <div className="mono absolute top-2 right-2 text-[10px] font-bold text-[#8B93A7]">x0</div>
+                          )}
+                          <div className="my-2 select-none" style={{ fontSize: 36, filter: filterStyle }}>
+                            {emojiVal}
                           </div>
-                          <div className="mt-1 font-bold text-xs" style={{ color: found ? "#EDEAE0" : "#8B93A7" }}>
-                            {found ? it.name : "???"}
+                          <div className="mt-1 font-bold text-xs" style={{ color: found ? "#EDEAE0" : discovered ? "#A0A8BC" : "#636B7F" }}>
+                            {nameVal}
                           </div>
-                          <div className="text-[9px] uppercase tracking-wider mt-1 font-bold" style={{ color: rc }}>
+                          <div className="text-[9px] uppercase tracking-wider mt-1 font-bold" style={{ color: discovered ? rc : "#4A5268" }}>
                             {RARITY[it.rarity].label}
                           </div>
                           {found && (
@@ -2994,9 +3527,41 @@ export default function DailyQuestWOD() {
                     <div>
                       <label className="block text-xs font-bold text-[#8B93A7] uppercase tracking-wider mb-1.5">가이드에게 전하는 상세 요청사항</label>
                       <textarea value={goalGuideRequest} onChange={(e) => setGoalGuideRequest(e.target.value)}
-                        placeholder="가이드가 오늘의 WOD 퀘스트를 쪼갤 때 적극 반영할 지침을 적어주십시오. (예: 주말에는 복습 위주, 실습 과제는 하루 최대 1개만 제안 요망 등)"
+                        placeholder="가이드가 오늘의 WOD 퀘스트를 쪼갤 때 적극 반영할 지침을 적어주십시오. (예: 주말에는 복습 위주, 실습 과제는 하루 최대 1개만 제안 요망, 필요한 정보 검색 가이드 등)"
                         rows={3}
                         className="w-full px-4 py-3 rounded-xl text-sm bg-[#0C0F16] text-[#EDEAE0] border border-[#2E3650] focus:border-[#E8B44C] focus:outline-none transition-colors resize-none" />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-[#8B93A7] uppercase tracking-wider mb-1.5">목표 타입 (수련 패턴)</label>
+                      <div className="grid grid-cols-3 gap-2">
+                        <button 
+                          onClick={() => setGoalType("auto")} 
+                          className={`py-2.5 px-3 rounded-xl text-xs font-bold border transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${goalType === "auto" ? "bg-[#E8B44C] text-[#1A1408] border-[#E8B44C] shadow-[0_0_10px_rgba(232,180,76,0.15)]" : "bg-[#1C2130] text-[#8B93A7] border-[#2E3650] hover:bg-[#2E3650]"}`}
+                        >
+                          <span className="text-sm">🪄</span>
+                          <span>자동 감지</span>
+                        </button>
+                        <button 
+                          onClick={() => setGoalType("milestone")} 
+                          className={`py-2.5 px-3 rounded-xl text-xs font-bold border transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${goalType === "milestone" ? "bg-[#6FA8DC] text-[#12151F] border-[#6FA8DC] shadow-[0_0_10px_rgba(111,168,220,0.15)]" : "bg-[#1C2130] text-[#8B93A7] border-[#2E3650] hover:bg-[#2E3650]"}`}
+                        >
+                          <span className="text-sm">📈</span>
+                          <span>마일스톤형</span>
+                        </button>
+                        <button 
+                          onClick={() => setGoalType("habit")} 
+                          className={`py-2.5 px-3 rounded-xl text-xs font-bold border transition-all flex flex-col items-center justify-center gap-1 cursor-pointer ${goalType === "habit" ? "bg-[#7BC98F] text-[#12151F] border-[#7BC98F] shadow-[0_0_10px_rgba(123,201,143,0.15)]" : "bg-[#1C2130] text-[#8B93A7] border-[#2E3650] hover:bg-[#2E3650]"}`}
+                        >
+                          <span className="text-sm">🔁</span>
+                          <span>습관형</span>
+                        </button>
+                      </div>
+                      <div className="text-[11px] text-[#8B93A7] mt-1.5 leading-relaxed">
+                        {goalType === "auto" && "💡 가이드가 목표 이름과 기한 여부를 분석해 최적의 형태로 자동 설계합니다."}
+                        {goalType === "milestone" && "📈 시험, 기획 등 순차적으로 전진하며 단계를 밟아가야 하는 목표에 추천합니다."}
+                        {goalType === "habit" && "🔁 운동, 공부 등 무리 없이 매일 일정한 템포로 지속해야 하는 일과에 추천합니다."}
+                      </div>
                     </div>
 
                     <button onClick={addGoal} className="w-full py-3.5 rounded-xl text-sm font-bold bg-[#E8B44C] text-[#1A1408] hover:brightness-110 transition-all shadow-[0_0_15px_rgba(232,180,76,0.2)]">
@@ -3008,14 +3573,15 @@ export default function DailyQuestWOD() {
                 {/* 기존 목표 리스트 */}
                 <div className="rounded-2xl p-6 bg-[#12151F] border border-[#2E3650]">
                   <div className="text-sm font-bold text-[#E8B44C] uppercase tracking-widest mb-4">현재 활성화된 원정 목표 리스트</div>
-                  {goals.length === 0 ? (
+                  {goals.filter(g => g.status !== "completed" && g.status !== "failed").length === 0 ? (
                     <div className="text-sm text-[#8B93A7] italic text-center p-6 bg-[#1C2130] rounded-xl border border-[#2E3650]">
-                      수립된 목표가 없습니다. 위의 폼에서 새 목표를 만들어주십시오.
+                      수립된 활성 목표가 없습니다. 위의 폼에서 새 목표를 만들어주십시오.
                     </div>
                   ) : (
-                    <div className="flex flex-col gap-3">
-                      {goals.map((g) => {
+                    <div className="flex flex-col gap-4">
+                      {goals.filter(g => g.status !== "completed" && g.status !== "failed").map((g) => {
                         const d = dday(g.deadline);
+                        const isDeadlinePassed = g.deadline && d !== null && d <= 0;
                         
                         if (editingGoalId === g.id) {
                           return (
@@ -3043,6 +3609,29 @@ export default function DailyQuestWOD() {
                                   rows={2}
                                   className="w-full px-3 py-2 rounded-lg text-xs bg-[#0C0F16] text-[#EDEAE0] border border-[#2E3650] focus:border-[#E8B44C] focus:outline-none transition-colors resize-none" />
                               </div>
+                              <div>
+                                <label className="block text-[10px] font-bold text-[#8B93A7] uppercase tracking-wider mb-1">목표 타입 (수련 패턴)</label>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  <button 
+                                    onClick={() => setEditGoalType("auto")} 
+                                    className={`py-1.5 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${editGoalType === "auto" ? "bg-[#E8B44C] text-[#1A1408] border-[#E8B44C]" : "bg-[#0C0F16] text-[#8B93A7] border-[#2E3650] hover:bg-[#2E3650]"}`}
+                                  >
+                                    🪄 자동
+                                  </button>
+                                  <button 
+                                    onClick={() => setEditGoalType("milestone")} 
+                                    className={`py-1.5 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${editGoalType === "milestone" ? "bg-[#6FA8DC] text-[#12151F] border-[#6FA8DC]" : "bg-[#0C0F16] text-[#8B93A7] border-[#2E3650] hover:bg-[#2E3650]"}`}
+                                  >
+                                    📈 마일스톤
+                                  </button>
+                                  <button 
+                                    onClick={() => setEditGoalType("habit")} 
+                                    className={`py-1.5 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${editGoalType === "habit" ? "bg-[#7BC98F] text-[#12151F] border-[#7BC98F]" : "bg-[#0C0F16] text-[#8B93A7] border-[#2E3650] hover:bg-[#2E3650]"}`}
+                                  >
+                                    🔁 습관형
+                                  </button>
+                                </div>
+                              </div>
                               <div className="flex gap-2 mt-1">
                                 <button onClick={() => saveEditGoal(g.id)} className="flex-1 py-2 rounded-lg text-xs font-bold bg-[#E8B44C] text-[#1A1408] hover:brightness-110">
                                   저장
@@ -3056,39 +3645,137 @@ export default function DailyQuestWOD() {
                         }
                         
                         return (
-                          <div key={g.id} className="rounded-xl p-4 flex items-center justify-between gap-4 bg-[#1C2130] border border-[#2E3650] transition-transform hover:-translate-y-0.5">
-                            <div className="flex items-center gap-3">
-                              <div className="w-3.5 h-3.5 rounded-full shrink-0" style={{ background: g.color }} />
-                              <div>
-                                <div className="font-bold text-sm text-[#EDEAE0]">
-                                  {g.name}
-                                  {g.stars && g.stars > 0 ? <span className="ml-2 text-[#E8B44C] text-xs">{"★".repeat(g.stars)}</span> : null}
-                                </div>
-                                <div className="mono text-xs text-[#8B93A7] mt-1">
-                                  {g.deadline ? `${g.deadline} (D-${d})` : "기한 없음"}{g.note ? ` · ${g.note}` : ""}
-                                </div>
-                                {g.guideRequest && (
-                                  <div className="text-xs text-[#E8B44C] bg-[#1C2130]/50 border border-[#E8B44C]/10 rounded-lg px-3 py-1.5 mt-2 flex items-start gap-1.5">
-                                    <span className="shrink-0">✉️</span>
-                                    <span>{g.guideRequest}</span>
+                          <div key={g.id} className={`rounded-xl p-4 flex flex-col gap-3 bg-[#1C2130] border transition-all hover:-translate-y-0.5 ${isDeadlinePassed ? "border-[#E07A6B] shadow-[0_0_15px_rgba(224,122,107,0.1)] animate-[pulse_3s_infinite]" : "border-[#2E3650]"}`}>
+                            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                              <div className="flex items-center gap-3">
+                                <div className="w-3.5 h-3.5 rounded-full shrink-0" style={{ background: g.color }} />
+                                <div>
+                                  <div className="font-bold text-sm text-[#EDEAE0] flex items-center flex-wrap gap-1.5">
+                                    <span>{g.name}</span>
+                                    {g.stars && g.stars > 0 ? <span className="text-[#E8B44C] text-xs">{"★".repeat(g.stars)}</span> : null}
+                                    {g.type === "milestone" && <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-[#6FA8DC]/15 text-[#6FA8DC] border border-[#6FA8DC]/20">📈 마일스톤형</span>}
+                                    {g.type === "habit" && <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-[#7BC98F]/15 text-[#7BC98F] border border-[#7BC98F]/20">🔁 습관형</span>}
+                                    {(g.type === "auto" || !g.type) && <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-[#E8B44C]/15 text-[#E8B44C] border border-[#E8B44C]/20">🪄 자동감지</span>}
                                   </div>
-                                )}
+                                  <div className="mono text-xs text-[#8B93A7] mt-1">
+                                    {g.deadline ? `${g.deadline} (D-${d})` : "기한 없음"}{g.note ? ` · ${g.note}` : ""}
+                                  </div>
+                                </div>
+                              </div>
+                              
+                              <div className="flex flex-wrap gap-2 self-stretch sm:self-auto justify-end">
+                                <div className="flex gap-1.5">
+                                  <button onClick={() => completeGoal(g.id, true)} className="text-xs px-2.5 py-1.5 rounded-lg font-bold bg-[#7BC98F]/15 hover:bg-[#7BC98F] text-[#7BC98F] hover:text-[#12151F] border border-[#7BC98F]/30 transition-all cursor-pointer flex items-center gap-1" title="목표 성공 완료 및 명예 아카이빙">
+                                    <span>🏆 성공</span>
+                                  </button>
+                                  <button onClick={() => completeGoal(g.id, false)} className="text-xs px-2.5 py-1.5 rounded-lg font-bold bg-[#E07A6B]/15 hover:bg-[#E07A6B] text-[#E07A6B] hover:text-[#EDEAE0] border border-[#E07A6B]/30 transition-all cursor-pointer flex items-center gap-1" title="목표 종결 처리">
+                                    <span>💀 종결</span>
+                                  </button>
+                                </div>
+                                <div className="flex gap-1.5">
+                                  <button onClick={() => {
+                                    setEditingGoalId(g.id);
+                                    setEditGoalName(g.name);
+                                    setEditGoalDeadline(g.deadline || "");
+                                    setEditGoalNote(g.note || "");
+                                    setEditGoalStars(g.stars || 0);
+                                    setEditGoalGuideRequest(g.guideRequest || "");
+                                    setEditGoalType(g.type || "auto");
+                                  }} className="text-xs px-2.5 py-1.5 rounded-lg text-[#6FA8DC] hover:bg-[#6FA8DC]/15 border border-[#6FA8DC]/30 transition-colors bg-transparent cursor-pointer">
+                                    수정
+                                  </button>
+                                  <button onClick={() => removeGoal(g.id)} className="text-xs px-2.5 py-1.5 rounded-lg text-[#E07A6B] hover:bg-[#E07A6B]/15 border border-[#E07A6B]/30 transition-colors bg-transparent cursor-pointer">
+                                    삭제
+                                  </button>
+                                </div>
                               </div>
                             </div>
-                            <div className="flex gap-2">
-                              <button onClick={() => {
-                                setEditingGoalId(g.id);
-                                setEditGoalName(g.name);
-                                setEditGoalDeadline(g.deadline || "");
-                                setEditGoalNote(g.note || "");
-                                setEditGoalStars(g.stars || 0);
-                                setEditGoalGuideRequest(g.guideRequest || "");
-                              }} className="text-xs px-3.5 py-2 rounded-xl text-[#6FA8DC] hover:bg-[#6FA8DC]11 border border-[#6FA8DC]33 transition-colors bg-transparent">
-                                수정
-                              </button>
-                              <button onClick={() => removeGoal(g.id)} className="text-xs px-3.5 py-2 rounded-xl text-[#E07A6B] hover:bg-[#E07A6B]11 border border-[#E07A6B]33 transition-colors bg-transparent">
-                                삭제
-                              </button>
+                            
+                            {g.guideRequest && (
+                              <div className="text-xs text-[#E8B44C] bg-[#1C2130]/50 border border-[#E8B44C]/10 rounded-lg px-3 py-1.5 flex items-start gap-1.5">
+                                <span className="shrink-0">✉️</span>
+                                <span>{g.guideRequest}</span>
+                              </div>
+                            )}
+
+                            {isDeadlinePassed && (
+                              <div className="p-3 rounded-lg bg-[#E07A6B]/10 border border-[#E07A6B]/20 flex flex-col sm:flex-row items-center justify-between gap-3">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-sm">⚠️</span>
+                                  <div className="text-xs">
+                                    <p className="font-bold text-[#E07A6B]">목표의 기한이 도래했습니다!</p>
+                                    <p className="text-[#8B93A7] text-[10px] mt-0.5">원정의 달성 결과를 결정하여 아카이브로 보내주십시오.</p>
+                                  </div>
+                                </div>
+                                <div className="flex gap-2 shrink-0">
+                                  <button onClick={() => completeGoal(g.id, true)} className="text-[11px] font-bold px-3 py-1.5 rounded bg-[#7BC98F] text-[#12151F] hover:brightness-110 transition-all cursor-pointer">
+                                    🏆 성공 완료
+                                  </button>
+                                  <button onClick={() => completeGoal(g.id, false)} className="text-[11px] font-bold px-3 py-1.5 rounded bg-[#E07A6B] text-[#EDEAE0] hover:brightness-110 transition-all cursor-pointer">
+                                    💀 종결 처리
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* 🏆 성취 보드 & 목표 아카이브 */}
+                <div className="rounded-2xl p-6 bg-[#12151F] border border-[#2E3650]">
+                  <div className="disp text-lg mb-2 text-[#E8B44C] tracking-wide uppercase font-bold italic">🏆 성취 보드 & 목표 아카이브</div>
+                  <p className="text-xs text-[#8B93A7] mb-4">
+                    완료되거나 종결된 원정 목표들의 명예로운 기록실입니다. 용사님이 쏟으신 시간과 노력이 이곳에 보존됩니다.
+                  </p>
+
+                  {goals.filter(g => g.status === "completed" || g.status === "failed").length === 0 ? (
+                    <div className="text-sm text-[#8B93A7] italic text-center p-6 bg-[#1C2130] rounded-xl border border-[#2E3650]">
+                      아직 아카이브된 목표가 없습니다. 활성화된 목표를 달성해 보드를 가득 채워보십시오! 🛡️
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {goals.filter(g => g.status === "completed" || g.status === "failed").map((g) => {
+                        const totalMin = totalMinutesOf(g.id);
+                        const isCompleted = g.status === "completed";
+                        
+                        return (
+                          <div key={g.id} className={`rounded-xl p-4 border flex flex-col justify-between gap-3 transition-all ${
+                            isCompleted 
+                              ? "bg-[#181D26] border-[#7BC98F]/40 shadow-[0_0_15px_rgba(123,201,143,0.05)]" 
+                              : "bg-[#151922] border-[#8B93A7]/10 opacity-75"
+                          }`}>
+                            <div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                  isCompleted ? "bg-[#7BC98F]/20 text-[#7BC98F]" : "bg-[#8B93A7]/20 text-[#8B93A7]"
+                                }`}>
+                                  {isCompleted ? "🏆 성공 달성" : "💀 종결됨"}
+                                </span>
+                                <div className="flex gap-1.5">
+                                  <button onClick={() => reactivateGoal(g.id)} className="text-[10px] px-2 py-1 rounded bg-[#6FA8DC]/10 hover:bg-[#6FA8DC] text-[#6FA8DC] hover:text-[#12151F] transition-all cursor-pointer font-bold">
+                                    재활성화
+                                  </button>
+                                  <button onClick={() => removeGoal(g.id)} className="text-[10px] px-2 py-1 rounded bg-[#E07A6B]/10 hover:bg-[#E07A6B] text-[#E07A6B] hover:text-[#EDEAE0] transition-all cursor-pointer font-bold">
+                                    영구삭제
+                                  </button>
+                                </div>
+                              </div>
+                              
+                              <div className="mt-2">
+                                <div className="font-bold text-sm text-[#EDEAE0] flex items-center gap-1.5">
+                                  <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: g.color }} />
+                                  <span>{g.name}</span>
+                                </div>
+                                {g.note && <div className="text-xs text-[#8B93A7] mt-1 italic">“{g.note}”</div>}
+                              </div>
+                            </div>
+
+                            <div className="pt-2.5 border-t border-[#2E3650] flex items-center justify-between text-xs">
+                              <span className="text-[#8B93A7]">누적 단련 시간</span>
+                              <span className="font-bold text-[#E8B44C] mono">⏱️ {totalMin}분</span>
                             </div>
                           </div>
                         );
@@ -3134,6 +3821,22 @@ export default function DailyQuestWOD() {
                   <p className="text-[11px] text-[#8B93A7] mt-4">
                     ⚠️ 미완료 퀘스트는 다음 날 1개당 -{PENALTY.PER_QUEST}P 차감 (하루 최대 -{PENALTY.DAILY_CAP}P) · 목표 및 수련 시간 설정 변경은 다음 WOD 설계부터 반영됩니다.
                   </p>
+                </div>
+
+                {/* 처음부터 다시 시작하기 (Zero-base Reset) */}
+                <div className="rounded-2xl p-6 bg-[#12151F] border border-[#E07A6B]/20 flex flex-col md:flex-row md:items-center justify-between gap-4 mt-2">
+                  <div>
+                    <div className="text-sm font-bold text-[#E07A6B] uppercase tracking-widest mb-1">⚠️ 초기화 및 모험 리셋</div>
+                    <p className="text-xs text-[#8B93A7] leading-relaxed">
+                      모든 원정 목표, 캐릭터 레벨, 퀘스트 기록, 보유 포인트 및 전리품(도감)을 포함한 <strong className="text-[#EDEAE0]">모든 데이터를 영구 삭제</strong>하고 처음부터 다시 시작합니다. 이 작업은 되돌릴 수 없습니다.
+                    </p>
+                  </div>
+                  <button 
+                    onClick={() => { setShowResetConfirmModal(true); play("click"); }} 
+                    className="shrink-0 px-4 py-2.5 rounded-xl text-xs font-bold text-[#E07A6B] hover:text-[#EDEAE0] bg-[#E07A6B]/10 hover:bg-[#E07A6B] border border-[#E07A6B]/30 hover:border-[#E07A6B] transition-all cursor-pointer"
+                  >
+                    처음부터 다시 시작하기
+                  </button>
                 </div>
 
               </div>
@@ -3187,23 +3890,23 @@ export default function DailyQuestWOD() {
           {/* Right Column: Inventory Loot & Stats Preview (Today tab only) */}
           {tab === "today" && (
             <aside className="w-full lg:w-80 bg-[#12151F] border border-[#2E3650] rounded-2xl p-6 flex flex-col gap-6 shrink-0 shadow-lg">
-              {/* Daily Stats Summary */}
+              {/* Cumulative Battle Stats (전적) */}
               <div>
-                <div className="text-xs uppercase text-[#8B93A7] tracking-widest font-bold mb-3 px-1">오늘의 요약</div>
+                <div className="text-xs uppercase text-[#8B93A7] tracking-widest font-bold mb-3 px-1">전적</div>
                 <div className="space-y-3 bg-[#1C2130] p-4 rounded-xl border border-[#2E3650]">
                   <div className="flex justify-between items-center text-sm">
-                    <span className="text-[#8B93A7]">연속 수행</span>
-                    <span className="font-bold text-[#7BC98F] mono">{streak}일째</span>
+                    <span className="text-[#8B93A7]">🔥 WOD Complete!!</span>
+                    <span className="font-bold text-[#7BC98F] mono">{allTimeWodCompletes}일</span>
                   </div>
                   <div className="flex justify-between items-center text-sm">
-                    <span className="text-[#8B93A7]">퀘스트 성공률</span>
+                    <span className="text-[#8B93A7]">⚔️ 완료한 퀘스트</span>
+                    <span className="font-bold text-[#6FA8DC] mono">{allTimeCompletedQuests}개</span>
+                  </div>
+                  <div className="flex justify-between items-center text-sm">
+                    <span className="text-[#8B93A7]">🎯 퀘스트 성공률</span>
                     <span className="font-bold text-[#E8B44C] mono">
-                      {totalCount > 0 ? `${Math.round((doneCount / totalCount) * 100)}%` : "0%"} ({doneCount}/{totalCount})
+                      {allTimeSuccessRate}% <span className="text-xs text-[#8B93A7] font-normal">({allTimeCompletedQuests}/{allTimeTotalQuests})</span>
                     </span>
-                  </div>
-                  <div className="flex justify-between items-center text-sm">
-                    <span className="text-[#8B93A7]">오늘 수련 시간</span>
-                    <span className="font-bold text-[#6FA8DC] mono">{week[6].minutes}분</span>
                   </div>
                 </div>
               </div>
@@ -3396,6 +4099,115 @@ export default function DailyQuestWOD() {
                 className="flex-1 py-3 bg-[#E8B44C] hover:bg-[#F2C15E] text-[#1A1408] font-bold rounded-xl transition-all shadow-[0_0_15px_rgba(232,180,76,0.3)] text-xs cursor-pointer"
               >
                 저장하기
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showQuestTransitionModal && pendingStartQuest && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm" onClick={() => { setShowQuestTransitionModal(false); setPendingStartQuest(null); }}>
+          <div className="relative w-full max-w-md bg-[#0C0F16] rounded-3xl p-6 md:p-8 border border-[#E8B44C]/30 flex flex-col items-center text-center shadow-[0_0_40px_rgba(232,180,76,0.15)] overflow-hidden" onClick={(e) => e.stopPropagation()}>
+            <div className="absolute inset-0 bg-gradient-to-br from-[#E8B44C]05 to-transparent opacity-20 pointer-events-none"></div>
+            
+            <div className="w-16 h-16 rounded-full bg-[#E8B44C]/10 border border-[#E8B44C]/30 flex items-center justify-center text-3xl mb-4 text-[#E8B44C]">
+              ⏱️
+            </div>
+
+            <h3 className="text-lg font-bold text-[#EDEAE0] flex items-center gap-1.5 mb-3 relative z-10">
+              진행 중인 퀘스트가 있습니다.
+            </h3>
+            
+            <p className="text-sm text-[#8B93A7] mb-6 relative z-10 leading-relaxed">
+              진행도를 저장하고 새 퀘스트를 시작하시겠습니까?
+            </p>
+
+            {/* Summary */}
+            <div className="w-full bg-[#1C2130] rounded-2xl p-4 border border-[#2E3650] mb-6 text-left space-y-2.5 text-xs">
+              <div>
+                <span className="text-[#8B93A7] block mb-0.5">현재 진행 중인 수련</span>
+                <span className="text-[#E07A6B] font-bold text-sm">
+                  {(() => {
+                    const activeQ = todayQuests.find(x => x.id === activeQuest);
+                    return activeQ ? activeQ.name : "진행 중 퀘스트";
+                  })()}
+                </span>
+                <span className="text-[#8B93A7] block mt-1">
+                  남은 시간: <span className="text-[#E8B44C] font-bold mono">{fmt(remaining)}</span> ({Math.max(1, Math.ceil(remaining / 60))}분 상당)
+                </span>
+              </div>
+              <div className="border-t border-[#2E3650] pt-2.5">
+                <span className="text-[#8B93A7] block mb-0.5">새로 시작할 수련</span>
+                <span className="text-[#7BC98F] font-bold text-sm">
+                  {pendingStartQuest.name}
+                </span>
+                <span className="text-[#8B93A7] block mt-1">
+                  설정 시간: <span className="text-[#6FA8DC] font-bold mono">{pendingStartQuest.minutes}분</span>
+                </span>
+              </div>
+            </div>
+
+            {/* Options */}
+            <div className="flex flex-col gap-2.5 w-full relative z-10">
+              <button
+                onClick={handleTransitionWithSave}
+                className="w-full py-3 bg-[#E8B44C] hover:bg-[#F2C15E] text-[#1A1408] font-bold rounded-xl transition-all shadow-[0_0_15px_rgba(232,180,76,0.3)] text-xs cursor-pointer"
+              >
+                💾 진행도 저장하고 시작 ({Math.max(1, Math.ceil(remaining / 60))}분으로 변경 저장)
+              </button>
+              <button
+                onClick={handleTransitionWithoutSave}
+                className="w-full py-3 bg-[#1C2130] hover:bg-[#232A3D] border border-[#2E3650] text-[#EDEAE0] font-bold rounded-xl transition-all text-xs cursor-pointer"
+              >
+                ⏳ 진행도 저장 없이 시작 (원래 {pendingStartQuest.minutes}분 상태 보존)
+              </button>
+              <button
+                onClick={() => { setShowQuestTransitionModal(false); setPendingStartQuest(null); play("click"); }}
+                className="w-full py-3 bg-transparent hover:bg-white/5 border border-[#2E3650] text-[#8B93A7] hover:text-[#EDEAE0] font-bold rounded-xl transition-all text-xs cursor-pointer"
+              >
+                ✕ 취소 (현재 수련 계속 진행)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showResetConfirmModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm" onClick={() => setShowResetConfirmModal(false)}>
+          <div className="relative w-full max-w-sm bg-[#0C0F16] rounded-3xl p-6 md:p-8 border border-[#E07A6B]/30 flex flex-col items-center text-center shadow-[0_0_40px_rgba(224,122,107,0.15)] overflow-hidden" onClick={(e) => e.stopPropagation()}>
+            <div className="absolute inset-0 bg-gradient-to-br from-[#E07A6B]05 to-transparent opacity-20 pointer-events-none"></div>
+            
+            <div className="w-16 h-16 rounded-full bg-[#E07A6B]/10 border border-[#E07A6B]/30 flex items-center justify-center text-3xl mb-4 text-[#E07A6B]">
+              ⚠️
+            </div>
+
+            <h3 className="text-lg font-bold text-[#E07A6B] flex items-center gap-1.5 mb-2 relative z-10">
+              정말 처음부터 다시 시작하시겠습니까?
+            </h3>
+            
+            <p className="text-xs text-[#8B93A7] mb-6 relative z-10 leading-relaxed">
+              모든 원정 목표, 캐릭터 성장 데이터, 포인트, 획득한 아이템 도감 및 수련 기록이 <span className="text-[#E07A6B] font-bold">영구적으로 삭제</span>되며, 복구할 수 없습니다. 
+              <br /><br />
+              처음 이 서비스를 사용하는 것처럼 완전히 깨끗한 상태(zero-base)에서 새로 모험을 시작하시겠습니까?
+            </p>
+
+            {/* Action controls */}
+            <div className="flex gap-3 w-full relative z-10">
+              <button
+                onClick={() => { setShowResetConfirmModal(false); play("click"); }}
+                className="flex-1 py-3 bg-[#1C2130] hover:bg-[#232A3D] border border-[#2E3650] text-[#8B93A7] hover:text-[#EDEAE0] font-bold rounded-xl transition-all text-xs cursor-pointer"
+              >
+                취소 (모험 계속하기)
+              </button>
+              <button
+                onClick={() => {
+                  setShowResetConfirmModal(false);
+                  play("penalty");
+                  resetAllData();
+                }}
+                className="flex-1 py-3 bg-[#E07A6B] hover:bg-[#E28577] text-white font-bold rounded-xl transition-all shadow-[0_0_15px_rgba(224,122,107,0.3)] text-xs cursor-pointer"
+              >
+                네, 삭제 후 리셋
               </button>
             </div>
           </div>
