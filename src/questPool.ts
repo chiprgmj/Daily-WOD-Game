@@ -13,6 +13,9 @@ export interface PoolQuest {
   action: string;
   reason: string;
   stage: number; // 마일스톤형: 진행 순서(1부터), 습관형: 0
+  material?: string; // 바로 쓰는 재료 (AI가 직접 쓴 표현·대본·문제 등)
+  steps?: string[];  // 진행 순서 2~4단계
+  doneWhen?: string; // 확인 가능한 완료 기준
 }
 
 // 풀 로직이 필요로 하는 목표 필드 (App의 Goal과 구조적으로 호환)
@@ -43,6 +46,9 @@ export interface PoolDayQuest {
   color: string;
   done: boolean;
   poolId?: string;
+  material?: string;
+  steps?: string[];
+  doneWhen?: string;
 }
 
 export type DaysMap = Record<string, { quests?: PoolDayQuest[] } | undefined>;
@@ -237,6 +243,9 @@ export function normalizePool(raw: any[]): PoolQuest[] {
       action: ACTION_KEYS.includes(q.action) ? q.action : "study",
       reason: String(q.reason || ""),
       stage: Number(q.stage) || i + 1,
+      ...(q.material ? { material: String(q.material) } : {}),
+      ...(Array.isArray(q.steps) && q.steps.length ? { steps: q.steps.map(String).slice(0, 6) } : {}),
+      ...(q.done_when || q.doneWhen ? { doneWhen: String(q.done_when || q.doneWhen) } : {}),
     }));
 }
 
@@ -253,7 +262,7 @@ export function mergePool(g: PoolGoal, fresh: PoolQuest[], days: DaysMap): PoolQ
 // ── AI 없이도 쓰는 기본 훈련 교본 (풀이 없을 때의 최후 대비책) ──
 const TEMPLATES: Record<Pattern, { action: string; name: (n: string) => string; minutes: number; reason: string }[]> = {
   milestone: [
-    { action: "mine", name: (n) => `「${n}」 다음 단계에 필요한 자료 모으기`, minutes: 20, reason: "길을 떠나기 전 지도를 펼쳐 보는 것이 순서라네." },
+    { action: "mine", name: (n) => `「${n}」 다음에 할 일 3가지 적고 첫 번째를 10분 해 보기`, minutes: 20, reason: "길을 떠나기 전 지도를 펼쳐 보는 것이 순서라네." },
     { action: "study", name: (n) => `「${n}」 핵심 개념 한 가지 정리하기`, minutes: 30, reason: "기초가 단단해야 다음 관문이 열리는 법이오." },
     { action: "build", name: (n) => `「${n}」 결과물 한 조각 만들기`, minutes: 40, reason: "작은 조각이라도 손에 쥐어야 진짜 전진이라네." },
     { action: "battle", name: (n) => `「${n}」 가장 미뤄 둔 어려운 부분 정면 돌파`, minutes: 30, reason: "가장 무서운 마수부터 베면 남은 길이 가벼워지지." },
@@ -360,6 +369,9 @@ export function buildDailyQuests(o: BuildOptions): BuildResult {
     picked.push({
       id: uid(), goalId: g.id, name: p.name, minutes: p.minutes, action: p.action,
       reason: p.reason, color: g.color, done: false, ...(fromPool ? { poolId: p.id } : {}),
+      ...(p.material ? { material: p.material } : {}),
+      ...(p.steps ? { steps: p.steps } : {}),
+      ...(p.doneWhen ? { doneWhen: p.doneWhen } : {}),
     });
     usedMin[g.id] = (usedMin[g.id] || 0) + p.minutes;
     total += p.minutes;

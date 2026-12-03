@@ -22,6 +22,9 @@ interface Quest {
   color: string;
   done: boolean;
   poolId?: string; // 퀘스트 풀에서 꺼낸 경우 원본 항목 id
+  material?: string; // 바로 쓰는 재료 (외울 표현, 대본, 문제 등)
+  steps?: string[];  // 진행 순서
+  doneWhen?: string; // 완료 기준
 }
 
 interface DayEntry {
@@ -2387,6 +2390,29 @@ export default function DailyQuestWOD() {
                                 )}
                               </div>
                               {q.reason && <div className="text-xs mt-3 pt-3 border-t border-[#2E3650] text-[#8B93A7] italic whitespace-pre-wrap">왜?: {renderTextWithLinks(q.reason)}</div>}
+                              {(q.material || (q.steps && q.steps.length > 0) || q.doneWhen) && (
+                                // 퀘스트 두루마리: 찾지 않고 바로 따라 할 수 있도록 재료·순서·완료 기준을 보여 줌
+                                <details open={!isDone} className="mt-2 rounded-xl bg-[#0C0F16] border border-[#2E3650] px-3 py-2 text-xs text-[#C9CED9]">
+                                  <summary className="cursor-pointer font-bold text-[#E8B44C] select-none">📜 퀘스트 두루마리</summary>
+                                  {q.material && (
+                                    <div className="mt-2">
+                                      <div className="text-[10px] text-[#8B93A7] mb-1">재료</div>
+                                      <div className="whitespace-pre-wrap leading-relaxed">{renderTextWithLinks(q.material)}</div>
+                                    </div>
+                                  )}
+                                  {q.steps && q.steps.length > 0 && (
+                                    <div className="mt-2">
+                                      <div className="text-[10px] text-[#8B93A7] mb-1">순서</div>
+                                      <ol className="list-decimal pl-4 space-y-0.5">
+                                        {q.steps.map((st, i) => <li key={i}>{st}</li>)}
+                                      </ol>
+                                    </div>
+                                  )}
+                                  {q.doneWhen && (
+                                    <div className="mt-2 text-[#7BC98F]">✔ 완료 기준: {q.doneWhen}</div>
+                                  )}
+                                </details>
+                              )}
                               {!isDone && (
                                 <div className="flex gap-3 mt-2 pl-4 sm:pl-14">
                                   <button onClick={() => deleteQuest(q.id)} className="text-xs text-[#E07A6B] hover:underline bg-none border-none p-0">

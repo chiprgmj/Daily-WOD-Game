@@ -2,7 +2,7 @@ import "dotenv/config"; // 다른 모듈이 환경변수를 읽기 전에 가장
 import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
-import { poolCounts, dedupeQuests } from "./poolQuality";
+import { poolCounts, dedupeQuests, filterActionable, SUPPLEMENT_MIN_DEFICIT } from "./poolQuality";
 import { needsSearch, SEARCH_MODE, generateWithFallback, checkAndRecord, refund, identify, AllModelsFailedError, MODEL_CHAIN, LIMITS, effectiveChain, availableModels } from "./aiGuard";
 
 
@@ -212,12 +212,15 @@ ${goalLines}
 1. milestone (계단형): 특정 결과나 기한이 있는 목표. '기초 → 실전 적용 → 심화 → 검증'처럼 난이도가 점점 오르는 순서로 설계하고, stage에 1부터 진행 순서를 매겨라. 같은 행동의 단순 반복은 피하라. "이미 완료한 퀘스트"가 있으면 그 다음 단계부터 이어서 설계하라.
 2. habit (리추얼형): 매일 꾸준히 이어가는 목표. 무리하지 않는 지속 가능한 루틴을 여러 변형으로 설계해 매일 돌려 쓸 수 있게 하라. stage는 0으로 둬라.
 
-[설계 규칙]
-1. 각 퀘스트는 15~60분, 이름은 즉시 실행 가능한 구체적 행동으로 (나쁜 예: "취업 준비하기", 좋은 예: "포트폴리오 1페이지 다듬기").
-2. "현재 상태(메모)"와 "상세 요청사항"을 최우선으로 반영해 수준에 맞게 설계하라.
-3. 한 목표 안에서도 행동 유형을 다양하게 섞어라: battle(도전적·무거운 과제), mine(자료 수집·리서치), build(결과물 제작), study(공부·분석), train(반복 연습), rest(회복).
-4. reason에는 '왜 이 퀘스트가 필요한지' 가이드 어투로 한 문장.
-5. 용사가 영상·유튜브·강의 추천을 요청한 목표에 한해, 실제 유튜브에서 검색할 구체적인 검색어를 youtube_query에 넣어라. 영상 주소를 지어내지 마라.
+[설계 규칙 — 가장 중요: 용사가 보자마자 그대로 따라 하면 끝나는 퀘스트]
+1. 각 퀘스트는 15~60분. 이름에는 대상과 양을 넣어라 (나쁜 예: "영어 표현 공부하기", 좋은 예: "카페 주문 표현 5개 외우고 소리 내어 3번 말하기").
+2. 필요한 재료는 네가 직접 써서 material에 담아라. 외울 표현과 예문, 따라 말할 대본, 풀어 볼 문제와 정답, 채워 넣을 템플릿, 체크리스트 등 실제 내용을 넣는다. 용사가 따로 자료를 찾거나 고르거나 검색해야 하는 퀘스트는 절대 만들지 마라 ("찾아보기", "알아보기", "검색하기", "조사하기", "골라서" 금지).
+3. steps에는 2~4개의 구체적인 진행 순서를 적어라.
+4. done_when에는 용사가 스스로 확인할 수 있는 완료 기준을 한 문장으로 (예: "대본을 보지 않고 끝까지 말했다", "5문장을 녹음했다").
+5. "현재 상태(메모)"와 "상세 요청사항"을 최우선으로 반영해 수준을 맞춰라. 수준 정보가 없으면 입문~초급으로 가정하고 material 첫 줄에 "(입문 기준)"처럼 가정을 적어라.
+6. 한 목표 안에서도 행동 유형을 섞어라: battle(가장 어렵고 무거운 과제), mine(주어진 재료를 정리·분류·요약), build(결과물 직접 만들기), study(재료를 읽고 익히기), train(반복 연습), rest(회복).
+7. reason에는 '왜 이 퀘스트가 필요한지' 가이드 어투로 한 문장.
+8. 용사가 영상·유튜브·강의 추천을 요청한 목표에 한해, 실제 유튜브에서 검색할 검색어를 youtube_query에 넣어라 (서버가 실제 영상 링크를 붙인다). 영상 주소를 지어내지 마라.
 
 반드시 아래 형식의 JSON만 마크다운 코드 블록(\`\`\`json ... \`\`\`)으로 응답하라. 다른 설명은 쓰지 마라.
 {
@@ -226,32 +229,84 @@ ${goalLines}
       "goal_id": "입력된 목표 id",
       "pattern": "milestone|habit",
       "quests": [
-        { "name": "구체적 행동", "minutes": 30, "action": "battle|mine|build|study|train|rest", "reason": "가이드 어투 한 문장", "stage": 1, "youtube_query": "필요할 때만" }
+        {
+          "name": "대상과 양이 들어간 구체적 행동",
+          "minutes": 30,
+          "action": "battle|mine|build|study|train|rest",
+          "material": "네가 직접 쓴 재료 (표현·예문·대본·문제와 정답·템플릿 등, 줄바꿈 가능)",
+          "steps": ["1단계", "2단계", "3단계"],
+          "done_when": "스스로 확인할 수 있는 완료 기준",
+          "reason": "가이드 어투 한 문장",
+          "stage": 1,
+          "youtube_query": "영상 요청이 있을 때만"
+        }
       ]
     }
   ]
 }`;
 
-  try {
-    const { model, result } = await generateWithFallback(prompt, system, (text) => {
-      const parsed = parseJsonFromText(text);
-      if (!Array.isArray(parsed?.pools) || parsed.pools.length === 0) throw new Error("Invalid pool JSON");
-      return parsed;
-    }, { search: useSearch });
+  const parsePools = (text: string) => {
+    const parsed = parseJsonFromText(text);
+    if (!Array.isArray(parsed?.pools) || parsed.pools.length === 0) throw new Error("Invalid pool JSON");
+    return parsed;
+  };
 
-    // 이름이 거의 같은 퀘스트와 이미 완료한 퀘스트의 반복을 걸러내고, 비율을 기록 (품질 확인용)
-    const stats: { goalId: string; requested: number; received: number; duplicates: number }[] = [];
-    result.pools.forEach((pool: any, pi: number) => {
+  try {
+    const { model, result } = await generateWithFallback(prompt, system, parsePools, { search: useSearch });
+
+    // 품질 관리: ① 실행 가능성 검사(재료·순서·완료 기준, '찾아보기' 금지) ② 중복 제거
+    type Stat = { goalId: string; requested: number; received: number; notActionable: number; duplicates: number; supplemented: number };
+    const stats: Stat[] = [];
+    const rejectedLog: Record<string, { name: string; issues: string[] }[]> = {};
+    const cleanPool = (pool: any, pi: number) => {
       // id가 틀리면 요청 순서로 짝을 맞춤 (클라이언트와 같은 규칙)
       const src = targetGoals.find((g: any) => g.id === pool.goal_id) || targetGoals[pi];
+      if (src) pool.goal_id = src.id;
       const idx = src ? targetGoals.indexOf(src) : -1;
-      const raw = Array.isArray(pool.quests) ? pool.quests : [];
+      const raw: any[] = Array.isArray(pool.quests) ? pool.quests : [];
+      const { kept: actionable, rejected } = filterActionable(raw);
       const isHabit = (pool.pattern || src?.patternHint) !== "milestone";
-      const { kept, removed } = dedupeQuests(raw, src ? list(src.doneNames) : [], isHabit);
+      const { kept, removed } = dedupeQuests(actionable, src ? list(src.doneNames) : [], isHabit);
       pool.quests = kept;
-      stats.push({ goalId: pool.goal_id, requested: idx >= 0 ? counts[idx] : 0, received: raw.length, duplicates: removed });
-    });
-    console.log(`[pool] model=${model} search=${useSearch}`, JSON.stringify(stats));
+      rejectedLog[pool.goal_id] = rejected;
+      stats.push({ goalId: pool.goal_id, requested: idx >= 0 ? counts[idx] : 0, received: raw.length, notActionable: rejected.length, duplicates: removed, supplemented: 0 });
+    };
+    result.pools.forEach(cleanPool);
+
+    // 검사에서 많이 빠진 목표만 모아 한 번 더 요청 (탈락 사유를 알려 주고, 이미 받은 것과 겹치지 않게)
+    const lacking = stats.filter((st) => st.requested - st.received + st.notActionable + st.duplicates >= SUPPLEMENT_MIN_DEFICIT && st.requested > 0);
+    if (lacking.length > 0) {
+      const lines = lacking.map((st) => {
+        const g = targetGoals.find((x: any) => x.id === st.goalId);
+        const have = (result.pools.find((p: any) => p.goal_id === st.goalId)?.quests || []).map((q: any) => q.name);
+        const need = Math.max(0, st.requested - have.length);
+        const why = (rejectedLog[st.goalId] || []).slice(0, 5).map((r) => `"${r.name}"(${r.issues.join(",")})`).join(" / ");
+        return `- id:"${st.goalId}" 목표:"${g?.name}" → 추가 퀘스트 ${need}개\n    · 이미 있는 퀘스트(겹치지 말 것): ${have.join(" / ") || "없음"}\n    · 탈락한 퀘스트와 사유: ${why || "없음"}`;
+      }).join("\n");
+      const supplementPrompt = `${prompt}\n\n[추가 요청] 위 규칙을 지키지 못해 탈락한 퀘스트가 있다. 아래 목표만, 적힌 개수만큼 새로 설계하라. 모든 퀘스트에 material·steps·done_when을 반드시 채우고, 용사가 무언가를 찾아야 하는 퀘스트는 만들지 마라.\n${lines}`;
+      try {
+        const extra = await generateWithFallback(supplementPrompt, system, parsePools, { search: useSearch });
+        for (const ep of extra.result.pools || []) {
+          const target = result.pools.find((p: any) => p.goal_id === ep.goal_id) || result.pools.find((p: any) => lacking.some((l) => l.goalId === p.goal_id));
+          if (!target) continue;
+          const raw: any[] = Array.isArray(ep.quests) ? ep.quests : [];
+          const { kept: actionable } = filterActionable(raw);
+          const isHabit = (target.pattern || "habit") !== "milestone";
+          const { kept } = dedupeQuests(actionable, [...target.quests.map((q: any) => q.name)], isHabit);
+          if (!isHabit) {
+            // 마일스톤형은 기존 단계 뒤로 이어 붙임
+            const base = target.quests.reduce((m: number, q: any) => Math.max(m, Number(q.stage) || 0), 0);
+            kept.forEach((q: any, i: number) => { q.stage = base + i + 1; });
+          }
+          target.quests.push(...kept);
+          const st = stats.find((x) => x.goalId === target.goal_id);
+          if (st) st.supplemented += kept.length;
+        }
+      } catch (supErr: any) {
+        console.warn("[pool] 보충 요청 실패, 1차 결과만 사용:", supErr?.message || supErr);
+      }
+    }
+    console.log(`[pool] model=${model} search=${useSearch}`, JSON.stringify(stats), JSON.stringify(rejectedLog).slice(0, 800));
 
     // 유튜브 검색어가 있는 퀘스트만 실제 영상 추천을 붙임 (YouTube API 할당량 보호를 위해 상한)
     let ytCount = 0;
@@ -260,7 +315,9 @@ ${goalLines}
         if (q.youtube_query && ytCount < MAX_YOUTUBE_PER_CALL) {
           ytCount++;
           try {
-            q.reason = (q.reason || "") + (await searchYouTube(q.youtube_query));
+            // 영상 링크는 재료로 붙임 (재료가 없던 영상 퀘스트도 바로 따라 할 수 있게)
+            const links = await searchYouTube(q.youtube_query);
+            q.material = q.material ? `${q.material}${links}` : links.trim();
           } catch (ytErr) {
             console.error("Failed to fetch live YouTube recommendation:", ytErr);
           }
