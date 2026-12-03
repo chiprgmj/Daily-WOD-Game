@@ -3,6 +3,7 @@ import {
   type PoolGoal, buildDailyQuests, localCoachNote, needsNewPool, needsRefill, normalizePool,
   mergePool, poolKeyOf, isMajorEdit, doneNamesOf, isActive, patternOf, preferenceOf,
 } from "./questPool";
+import { GuideWaitingModal, GuideWaitingBanner } from "./GuideWaiting";
 import { auth, db, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, setDoc, onSnapshot, User, deleteDoc } from "./firebase";
 
 // ─────────────────────────────────────────────
@@ -1299,6 +1300,10 @@ export default function DailyQuestWOD() {
   // (여러 목표를 한 번의 호출로 묶어서 요청)
   // ─────────────────────────────────────────────
   const poolRequestRef = useRef<Promise<Goal[] | null> | null>(null);
+  // 풀 요청 대기 안내: 언제부터, 어떤 목표를 설계 중인지 / 화면을 막고 기다리는 중인지
+  const [poolWait, setPoolWait] = useState<{ since: number; goalNames: string[] } | null>(null);
+  const [poolWaitBlocking, setPoolWaitBlocking] = useState<boolean>(false);
+  const POOL_TIMEOUT_MS = 120 * 1000; // 2분이 넘으면 포기하고 기본 교본으로 진행
   const poolRetryAtRef = useRef<number>(0); // 한도에 걸렸을 때 다음 시도 가능 시각
   // 같은 목표를 짧은 시간에 반복 요청하지 않도록 마지막 시도 기록 (목표 id → 내용 키·시각)
   const poolAttemptRef = useRef<Record<string, { key: string; at: number }>>({});
@@ -1316,11 +1321,15 @@ export default function DailyQuestWOD() {
     for (const g of targets) poolAttemptRef.current[g.id] = { key: poolKeyOf(g), at: now };
 
     const run = (async (): Promise<Goal[] | null> => {
+      setPoolWait({ since: Date.now(), goalNames: targets.map((g) => g.name) });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), POOL_TIMEOUT_MS);
       try {
         const lv = levelInfo(xp);
         const idToken = user ? await user.getIdToken() : "";
         const response = await fetch("/api/coach/pool", {
           method: "POST",
+          signal: controller.signal,
           headers: {
             "Content-Type": "application/json",
             ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
@@ -1387,6 +1396,8 @@ export default function DailyQuestWOD() {
         if (e?.code === "QUOTA_EXCEEDED") setQuotaExceededModalOpen(true);
         return null;
       } finally {
+        clearTimeout(timer);
+        setPoolWait(null);
         poolRequestRef.current = null;
       }
     })();
@@ -1424,7 +1435,8 @@ export default function DailyQuestWOD() {
       // 풀이 아예 없는 목표가 있으면 먼저 받아 옴 (실패해도 진행)
       const missing = workingGoals.filter(needsNewPool);
       if (missing.length > 0) {
-        const updated = await requestPools(missing, goals);
+        setPoolWaitBlocking(true); // 첫 WOD는 풀이 있어야 하므로 대기 창을 띄움
+        const updated = await requestPools(missing, goals).finally(() => setPoolWaitBlocking(false));
         if (updated) workingGoals = updated.filter(isActive);
       }
 
@@ -2119,8 +2131,13 @@ export default function DailyQuestWOD() {
 
   const renderTodayWOD = () => (
               <div className="flex flex-col gap-6 w-full">
+                {/* 새 목표의 두루마리를 뒤에서 쓰는 중 */}
+                {poolWait && !poolWaitBlocking && (
+                  <GuideWaitingBanner since={poolWait.since} goalNames={poolWait.goalNames} />
+                )}
+
                 {/* WOD 설계 중 로딩 */}
-                {generating && (
+                {generating && !poolWaitBlocking && (
                   <div className="rounded-2xl p-8 text-center bg-[#12151F] border border-[#2E3650]">
                     <div className="inline-block rounded-full mb-3" style={{ width: 32, height: 32, border: `3px solid #2E3650`, borderTopColor: C.gold, animation: "spin 0.9s linear infinite" }} />
                     <div className="disp text-lg text-[#E8B44C]">가이드가 오늘의 WOD를 설계하는 중…</div>
@@ -2561,6 +2578,7 @@ export default function DailyQuestWOD() {
         @keyframes bob { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
         @keyframes pop { 0% { opacity: 0; transform: translate(-50%, 0) scale(0.6); } 30% { opacity: 1; } 100% { opacity: 0; transform: translate(-50%, -26px) scale(1.15); } }
         @keyframes spin { to { transform: rotate(360deg); } }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
         @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
       `}</style>
 
@@ -4306,21 +4324,8 @@ export default function DailyQuestWOD() {
         </div>
       )}
 
-      {generating && (
-        <div className="fixed inset-0 z-[100] flex flex-col items-center justify-center p-6 bg-black/85 backdrop-blur-md" onClick={(e) => e.stopPropagation()}>
-          <div className="max-w-md w-full bg-[#12151F] border border-[#2E3650] rounded-2xl p-8 text-center shadow-[0_0_50px_rgba(232,180,76,0.15)] flex flex-col items-center justify-center">
-            <div className="relative mb-6">
-              <div className="w-16 h-16 rounded-full border-4 border-[#2E3650] border-t-[#E8B44C] animate-spin" />
-              <span className="absolute inset-0 flex items-center justify-center text-2xl">🧙‍♂️</span>
-            </div>
-            <h3 className="disp text-lg text-[#E8B44C] font-bold mb-3 leading-relaxed">
-              길드 가이드가 새로운 수련(WOD)을 정밀 설계하고 있습니다... 📜
-            </h3>
-            <p className="text-xs text-[#8B93A7] leading-relaxed">
-              목표 기한, 중요도, 가이드 요청사항 및 최근 7일간의 수련 이력을 종합 분석하여 최적의 퀘스트를 구상 중입니다. 잠시만 기다려 주십시오!
-            </p>
-          </div>
-        </div>
+      {generating && poolWaitBlocking && poolWait && (
+        <GuideWaitingModal since={poolWait.since} goalNames={poolWait.goalNames} />
       )}
 
       {quotaExceededModalOpen && (
