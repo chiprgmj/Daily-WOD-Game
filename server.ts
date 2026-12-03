@@ -19,24 +19,23 @@ if (!process.env.GEMINI_API_KEY) {
 
 function parseJsonFromText(text: string): any {
   if (!text) return {};
-  // Try to find the JSON block inside markdown backticks
-  const match = text.match(/```json\s*([\s\S]*?)\s*```/) || text.match(/```\s*([\s\S]*?)\s*```/);
-  const clean = match ? match[1].trim() : text.trim();
-  try {
-    return JSON.parse(clean);
-  } catch (e) {
-    // Fallback: try locating boundaries of the main JSON object
-    const startIdx = clean.indexOf('{');
-    const endIdx = clean.lastIndexOf('}');
-    if (startIdx !== -1 && endIdx !== -1) {
-      try {
-        return JSON.parse(clean.substring(startIdx, endIdx + 1));
-      } catch (e2) {
-        throw new Error("JSON parsing failed. Raw response: " + text);
-      }
-    }
-    throw e;
+  const raw = text.trim();
+  // 1) JSON 모드 응답은 그대로 파싱
+  try { return JSON.parse(raw); } catch { /* 아래 방법 시도 */ }
+  // 2) 코드 블록: 재료 안에 ``` 가 들어 있어도 잘리지 않게 첫 ```json 부터 '마지막' ``` 까지
+  const open = raw.indexOf("```");
+  const close = raw.lastIndexOf("```");
+  if (open !== -1 && close > open) {
+    const inner = raw.slice(raw.indexOf("\n", open) + 1, close).trim();
+    try { return JSON.parse(inner); } catch { /* 아래 방법 시도 */ }
   }
+  // 3) 가장 바깥 중괄호 범위
+  const startIdx = raw.indexOf("{");
+  const endIdx = raw.lastIndexOf("}");
+  if (startIdx !== -1 && endIdx > startIdx) {
+    try { return JSON.parse(raw.slice(startIdx, endIdx + 1)); } catch { /* 실패 */ }
+  }
+  throw new Error("JSON parsing failed. Raw response(앞부분): " + raw.slice(0, 300));
 }
 
 function parseISO8601DurationToSeconds(duration: string): number {
@@ -157,7 +156,12 @@ async function searchYouTube(query: string): Promise<string> {
 // ─────────────────────────────────────────────
 const MAX_YOUTUBE_PER_CALL = 6;
 
+// 로그에 남길 짧은 표시만 허용 (영문·숫자 16자 이내)
+const safeTag = (v: unknown) => String(v || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) || "-";
+
 app.post("/api/coach/pool", async (req, res) => {
+  const startedAt = Date.now();
+  const logTag = `req=${safeTag(req.headers["x-request-id"])} tag=${safeTag(req.headers["x-client-tag"])}`;
   const { goals, userState } = req.body || {};
   if (!Array.isArray(goals) || goals.length === 0) {
     return res.status(400).json({ error: "goals is required" });
@@ -251,8 +255,11 @@ ${goalLines}
     return parsed;
   };
 
+  // 서버 전체 마감: 클라이언트가 기다리는 시간(2분 30초)보다 넉넉히 짧게
+  const deadline = Date.now() + 100 * 1000;
+
   try {
-    const { model, result } = await generateWithFallback(prompt, system, parsePools, { search: useSearch });
+    const { model, result } = await generateWithFallback(prompt, system, parsePools, { search: useSearch, deadline, logTag });
 
     // 품질 관리: ① 실행 가능성 검사(재료·순서·완료 기준, '찾아보기' 금지) ② 중복 제거
     type Stat = { goalId: string; requested: number; received: number; notActionable: number; duplicates: number; supplemented: number };
@@ -275,7 +282,7 @@ ${goalLines}
 
     // 검사에서 많이 빠진 목표만 모아 한 번 더 요청 (탈락 사유를 알려 주고, 이미 받은 것과 겹치지 않게)
     const lacking = stats.filter((st) => st.requested - st.received + st.notActionable + st.duplicates >= SUPPLEMENT_MIN_DEFICIT && st.requested > 0);
-    if (lacking.length > 0) {
+    if (lacking.length > 0 && deadline - Date.now() > 45 * 1000) { // 시간이 충분할 때만 보충
       const lines = lacking.map((st) => {
         const g = targetGoals.find((x: any) => x.id === st.goalId);
         const have = (result.pools.find((p: any) => p.goal_id === st.goalId)?.quests || []).map((q: any) => q.name);
@@ -285,7 +292,7 @@ ${goalLines}
       }).join("\n");
       const supplementPrompt = `${prompt}\n\n[추가 요청] 위 규칙을 지키지 못해 탈락한 퀘스트가 있다. 아래 목표만, 적힌 개수만큼 새로 설계하라. 모든 퀘스트에 material·steps·done_when을 반드시 채우고, 용사가 무언가를 찾아야 하는 퀘스트는 만들지 마라.\n${lines}`;
       try {
-        const extra = await generateWithFallback(supplementPrompt, system, parsePools, { search: useSearch });
+        const extra = await generateWithFallback(supplementPrompt, system, parsePools, { search: useSearch, deadline, logTag });
         for (const ep of extra.result.pools || []) {
           const target = result.pools.find((p: any) => p.goal_id === ep.goal_id) || result.pools.find((p: any) => lacking.some((l) => l.goalId === p.goal_id));
           if (!target) continue;
@@ -303,10 +310,10 @@ ${goalLines}
           if (st) st.supplemented += kept.length;
         }
       } catch (supErr: any) {
-        console.warn("[pool] 보충 요청 실패, 1차 결과만 사용:", supErr?.message || supErr);
+        console.warn(`[pool] ${logTag} 보충 요청 실패, 1차 결과만 사용:`, supErr?.message || supErr);
       }
     }
-    console.log(`[pool] model=${model} search=${useSearch}`, JSON.stringify(stats), JSON.stringify(rejectedLog).slice(0, 800));
+    console.log(`[pool] ${logTag} ${who.isGuest ? "guest" : "user"} ${Math.round((Date.now() - startedAt) / 1000)}s model=${model} search=${useSearch}`, JSON.stringify(stats), JSON.stringify(rejectedLog).slice(0, 800));
 
     // 유튜브 검색어가 있는 퀘스트만 실제 영상 추천을 붙임 (YouTube API 할당량 보호를 위해 상한)
     let ytCount = 0;
@@ -328,7 +335,7 @@ ${goalLines}
     res.json({ model, search: useSearch, pools: result.pools, stats });
   } catch (error: any) {
     refund(who.key); // 설계에 실패했으면 한도를 깎지 않음
-    console.error("Pool generation error:", error);
+    console.error(`[pool] ${logTag} 실패 ${Math.round((Date.now() - startedAt) / 1000)}s:`, String(error?.message || error).slice(0, 500));
     // attempts: 모델별 실패 사유 (원인 파악용)
     const attempts = error instanceof AllModelsFailedError ? error.attempts : undefined;
     if (error instanceof AllModelsFailedError && error.quota) {
@@ -340,6 +347,25 @@ ${goalLines}
     }
     res.status(500).json({ error: error?.message || "Pool generation failed", attempts });
   }
+});
+
+// 앱 쪽 진단 기록 (앱이 기다리다 포기함, 교본으로 대체함 등). 개인정보 없이 짧은 값만 남김
+const CLIENT_EVENTS = new Set(["pool_ok", "pool_timeout", "pool_error", "pool_rate_limited", "wod_template", "wod_swapped"]);
+const clientLogHits = new Map<string, number[]>(); // IP별 1분 20건 제한 (로그 도배 방지)
+app.post("/api/client-log", express.json({ limit: "2kb", type: () => true }), (req, res) => {
+  const ip = req.ip || "unknown";
+  const now = Date.now();
+  const recent = (clientLogHits.get(ip) || []).filter((t) => now - t < 60 * 1000);
+  if (recent.length >= 20) return res.status(204).end();
+  recent.push(now);
+  clientLogHits.set(ip, recent);
+  const b = req.body || {};
+  if (!CLIENT_EVENTS.has(b.event)) return res.status(204).end();
+  const sec = Number.isFinite(Number(b.sec)) ? ` ${Math.round(Number(b.sec))}s` : "";
+  const count = Number.isFinite(Number(b.count)) ? ` count=${Number(b.count)}` : "";
+  const detail = b.detail ? ` detail=${String(b.detail).replace(/[\r\n]/g, " ").slice(0, 200)}` : "";
+  console.log(`[client] ${b.event} req=${safeTag(b.reqId)} tag=${safeTag(b.tag)}${sec}${count}${detail}`);
+  res.status(204).end();
 });
 
 // 현재 설정 확인용 (민감 정보 없음): 선호 순서, 실제 사용 순서, 이 키로 쓸 수 있는 모델, 한도

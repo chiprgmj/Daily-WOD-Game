@@ -2,8 +2,10 @@ import { useState, useEffect, useRef } from "react";
 import {
   type PoolGoal, buildDailyQuests, localCoachNote, needsNewPool, needsRefill, normalizePool,
   mergePool, poolKeyOf, isMajorEdit, doneNamesOf, isActive, patternOf, preferenceOf,
+  swapTemplateQuests, weightOf, FIRST_POOL_GOALS, MAX_GOALS_PER_REQUEST,
 } from "./questPool";
 import { GuideWaitingModal, GuideWaitingBanner } from "./GuideWaiting";
+import { clientTag, newRequestId, reportClientEvent } from "./clientLog";
 import { auth, db, googleProvider, signInWithPopup, signOut, onAuthStateChanged, doc, setDoc, onSnapshot, User, deleteDoc } from "./firebase";
 
 // ─────────────────────────────────────────────
@@ -23,6 +25,7 @@ interface Quest {
   color: string;
   done: boolean;
   poolId?: string; // 퀘스트 풀에서 꺼낸 경우 원본 항목 id
+  fromTemplate?: boolean; // 기본 훈련 교본 퀘스트 (맞춤 풀이 오면 교체)
   material?: string; // 바로 쓰는 재료 (외울 표현, 대본, 문제 등)
   steps?: string[];  // 진행 순서
   doneWhen?: string; // 완료 기준
@@ -1303,7 +1306,7 @@ export default function DailyQuestWOD() {
   // 풀 요청 대기 안내: 언제부터, 어떤 목표를 설계 중인지 / 화면을 막고 기다리는 중인지
   const [poolWait, setPoolWait] = useState<{ since: number; goalNames: string[] } | null>(null);
   const [poolWaitBlocking, setPoolWaitBlocking] = useState<boolean>(false);
-  const POOL_TIMEOUT_MS = 120 * 1000; // 2분이 넘으면 포기하고 기본 교본으로 진행
+  const POOL_TIMEOUT_MS = 150 * 1000; // 2분 30초가 넘으면 포기하고 기본 교본으로 진행
   const poolRetryAtRef = useRef<number>(0); // 한도에 걸렸을 때 다음 시도 가능 시각
   // 같은 목표를 짧은 시간에 반복 요청하지 않도록 마지막 시도 기록 (목표 id → 내용 키·시각)
   const poolAttemptRef = useRef<Record<string, { key: string; at: number }>>({});
@@ -1316,12 +1319,17 @@ export default function DailyQuestWOD() {
       return !a || a.key !== poolKeyOf(g) || now - a.at > POOL_RETRY_MS;
     });
     if (targets.length === 0) return null;
+    // 목표가 많으면 응답이 길어져 시간 초과되므로 중요한 목표부터 나눠서 요청 (나머지는 다음 차례)
+    targets = [...targets].sort((a, b) => weightOf(b, dday) - weightOf(a, dday)).slice(0, MAX_GOALS_PER_REQUEST);
     if (now < poolRetryAtRef.current) return null;
     if (poolRequestRef.current) return poolRequestRef.current;
     for (const g of targets) poolAttemptRef.current[g.id] = { key: poolKeyOf(g), at: now };
 
     const run = (async (): Promise<Goal[] | null> => {
       setPoolWait({ since: Date.now(), goalNames: targets.map((g) => g.name) });
+      const reqId = newRequestId();
+      const startedAt = Date.now();
+      const elapsed = () => Math.round((Date.now() - startedAt) / 1000);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), POOL_TIMEOUT_MS);
       try {
@@ -1332,6 +1340,8 @@ export default function DailyQuestWOD() {
           signal: controller.signal,
           headers: {
             "Content-Type": "application/json",
+            "X-Request-Id": reqId,       // 서버 로그에서 이 요청을 찾기 위한 표시
+            "X-Client-Tag": clientTag(), // 익명 기기 표시
             ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
           },
           body: JSON.stringify({
@@ -1390,9 +1400,34 @@ export default function DailyQuestWOD() {
           return { ...updated, poolKey: poolKeyOf(updated) }; // 패턴 판단까지 반영한 키
         });
         setGoals((gs) => apply(gs));
-        return apply(baseGoals);
+        const appliedGoals = apply(baseGoals);
+        // 오늘 이미 '기본 교본'으로 받은 퀘스트가 있으면 맞춤 퀘스트로 교체
+        setDays((d) => {
+          const entry = d[today];
+          if (!entry?.quests?.length) return d;
+          let qs = entry.quests;
+          let swapped = false;
+          for (const g of appliedGoals) {
+            if (!byId[g.id]) continue;
+            const next = swapTemplateQuests(qs, g, d, today, dday);
+            if (next) { qs = next as Quest[]; swapped = true; }
+          }
+          if (!swapped) return d;
+          setTimeout(() => showToast("가이드가 맞춤 퀘스트 두루마리를 완성해 교본 퀘스트와 바꿨다 📜"), 0);
+          reportClientEvent("wod_swapped", { reqId });
+          // 교본 퀘스트가 모두 바뀌었으면 '가이드가 원정 중' 안내도 바꿈
+          const stillTemplate = qs.some((q) => q.fromTemplate && !q.done);
+          const coachNote = stillTemplate ? entry.coachNote : "늦어서 미안하오! 맞춤 두루마리가 방금 도착해 교본 퀘스트와 바꿔 두었네.";
+          return { ...d, [today]: { ...entry, quests: qs, coachNote } };
+        });
+        reportClientEvent("pool_ok", { reqId, sec: elapsed(), count: Object.keys(byId).length });
+        return appliedGoals;
       } catch (e: any) {
         console.warn("퀘스트 풀 요청 실패, 기존 풀·기본 교본으로 진행:", e);
+        // 앱이 기다리다 포기했는지, 서버가 실패했는지 구분해서 남김
+        const event = controller.signal.aborted ? "pool_timeout"
+          : e?.code === "RATE_LIMITED" ? "pool_rate_limited" : "pool_error";
+        reportClientEvent(event, { reqId, sec: elapsed(), detail: String(e?.code || e?.message || e) });
         if (e?.code === "QUOTA_EXCEEDED") setQuotaExceededModalOpen(true);
         return null;
       } finally {
@@ -1433,10 +1468,13 @@ export default function DailyQuestWOD() {
 
     try {
       // 풀이 아예 없는 목표가 있으면 먼저 받아 옴 (실패해도 진행)
-      const missing = workingGoals.filter(needsNewPool);
+      const missing = workingGoals.filter(needsNewPool)
+        .sort((a, b) => weightOf(b, dday) - weightOf(a, dday));
       if (missing.length > 0) {
-        setPoolWaitBlocking(true); // 첫 WOD는 풀이 있어야 하므로 대기 창을 띄움
-        const updated = await requestPools(missing, goals).finally(() => setPoolWaitBlocking(false));
+        // 중요한 목표 2개만 기다렸다가 바로 WOD를 짬. 나머지는 일단 기본 교본으로 넣고,
+        // 뒤에서 풀이 도착하면 자동으로 맞춤 퀘스트로 교체됨
+        setPoolWaitBlocking(true);
+        const updated = await requestPools(missing.slice(0, FIRST_POOL_GOALS), goals).finally(() => setPoolWaitBlocking(false));
         if (updated) workingGoals = updated.filter(isActive);
       }
 
@@ -1471,6 +1509,9 @@ export default function DailyQuestWOD() {
         shuffleSeed: seed,
       });
       if (quests.length === 0) return;
+      if (usedTemplate) {
+        reportClientEvent("wod_template", { count: quests.filter((q) => q.fromTemplate).length, detail: isRegen ? "regen" : "new_day" });
+      }
 
       const coachNote = usedTemplate
         ? "가이드가 원정 중이라 기본 훈련 교본으로 보드를 짰소. 가이드가 돌아오면 맞춤 퀘스트로 채워 두겠네."

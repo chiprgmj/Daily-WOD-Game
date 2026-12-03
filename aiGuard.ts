@@ -11,7 +11,8 @@ import path from "path";
 const num = (v: string | undefined, d: number) => (v !== undefined && v !== "" && !isNaN(Number(v)) ? Number(v) : d);
 
 // 선호 순서. 실제로는 이 API 키로 쓸 수 있는 모델만 골라서 사용 (effectiveChain 참고)
-export const MODEL_CHAIN = (process.env.AI_MODELS || "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash")
+// 실제 운영 로그상 3.5-flash는 혼잡(503)으로 2분 가까이 묶이는 일이 잦아, 빠르고 안정적인 Flash-Lite를 앞에 둠
+export const MODEL_CHAIN = (process.env.AI_MODELS || "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.5-flash,gemini-2.5-flash")
   .split(",").map((s) => s.trim()).filter(Boolean);
 
 export const LIMITS = {
@@ -216,11 +217,15 @@ function quotaDetail(e: any): { quotaId?: string; quotaValue?: string; retryDela
   }
 }
 
+// 모델 하나가 이 시간 안에 답하지 않으면 끊고 다음 모델로 (혼잡한 모델에 묶여 전체가 시간 초과되는 것 방지)
+const MODEL_TIMEOUT_MS = num(process.env.AI_MODEL_TIMEOUT_SECONDS, 40) * 1000;
+const MIN_ATTEMPT_MS = 15 * 1000; // 남은 시간이 이보다 적으면 더 시도하지 않음
+
 export async function generateWithFallback<T>(
   prompt: string,
   system: string,
   parse: (text: string) => T,
-  opts: { search?: boolean } = {},
+  opts: { search?: boolean; deadline?: number; logTag?: string } = {},
 ): Promise<{ model: string; result: T }> {
   let sawQuota = false;
   let lastError: any = null;
@@ -234,17 +239,33 @@ export async function generateWithFallback<T>(
     // 검색을 쓸 수 있으면 검색 포함 → 할당량에 막히면 같은 모델로 검색 없이 한 번 더
     const variants = !isGemma && opts.search && Date.now() >= searchBlockedUntil ? [true, false] : [false];
     for (const search of variants) {
+      // 전체 마감 시간 안에서만 시도
+      const remaining = (opts.deadline ?? Infinity) - Date.now();
+      if (remaining < MIN_ATTEMPT_MS) {
+        attempts.push({ model, status: "skipped", quota: false, message: "마감 시간이 부족해 시도하지 않음" });
+        break;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.min(MODEL_TIMEOUT_MS, remaining));
       try {
         const response = await getClient().models.generateContent({
           model,
           contents: isGemma ? `${system}\n\n${prompt}` : prompt,
-          config: isGemma ? {} : { systemInstruction: system, ...(search ? { tools: [{ googleSearch: {} }] } : {}) },
+          config: isGemma ? { abortSignal: controller.signal } : {
+            systemInstruction: system,
+            abortSignal: controller.signal,
+            // 검색을 쓰지 않을 때는 JSON 모드로 받아 형식 오류를 줄임
+            ...(search ? { tools: [{ googleSearch: {} }] } : { responseMimeType: "application/json" }),
+          },
         });
+        clearTimeout(timer);
         const text = response.text;
         if (!text) throw new Error("Empty response");
         // 검색을 원했는데 빼고 성공한 경우에만 표시
         return { model: !search && opts.search ? `${model} (검색 없이)` : model, result: parse(text) };
       } catch (e: any) {
+        clearTimeout(timer);
+        if (controller.signal.aborted) e = Object.assign(new Error(`응답 시간 초과(${Math.round(Math.min(MODEL_TIMEOUT_MS, remaining) / 1000)}초)`), { status: "timeout" });
         lastError = e;
         const quota = isQuotaError(e);
         attempts.push({
@@ -254,7 +275,7 @@ export async function generateWithFallback<T>(
           ...quotaDetail(e),
           message: String(e?.message || e).replace(/key=[^&\s"]+/gi, "key=***").slice(0, 200),
         });
-        console.warn(`[aiGuard] ${model}${search ? " +검색" : ""} 실패:`, e?.message || e);
+        console.warn(`[aiGuard]${opts.logTag ? " " + opts.logTag : ""} ${model}${search ? " +검색" : ""} 실패:`, String(e?.message || e).slice(0, 500));
         if (quota && search) {
           searchBlockedUntil = Date.now() + 60 * 60 * 1000; // 검색 할당량 문제일 수 있으니 1시간 검색 끔
           continue; // 같은 모델을 검색 없이 재시도
@@ -264,11 +285,13 @@ export async function generateWithFallback<T>(
           modelBlockedUntil.set(model, Date.now() + MODEL_COOLDOWN_MS);
         } else if (Number(e?.status) === 404) {
           modelBlockedUntil.set(model, Date.now() + MODEL_MISSING_MS); // 없는 모델은 하루 동안 시도 안 함
+        } else if (Number(e?.status) === 503 || e?.status === "timeout" || /UNAVAILABLE|high demand/i.test(String(e?.message))) {
+          modelBlockedUntil.set(model, Date.now() + MODEL_COOLDOWN_MS); // 혼잡하거나 느린 모델은 잠시 건너뜀
         }
         break; // 다음 모델로
       }
     }
   }
-  console.warn("[aiGuard] 모든 모델 실패:", JSON.stringify(attempts));
+  console.warn(`[aiGuard]${opts.logTag ? " " + opts.logTag : ""} 모든 모델 실패:`, JSON.stringify(attempts));
   throw new AllModelsFailedError(sawQuota, lastError, attempts);
 }

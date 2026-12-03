@@ -46,6 +46,7 @@ export interface PoolDayQuest {
   color: string;
   done: boolean;
   poolId?: string;
+  fromTemplate?: boolean; // 기본 훈련 교본으로 만든 퀘스트 (맞춤 풀이 오면 교체 대상)
   material?: string;
   steps?: string[];
   doneWhen?: string;
@@ -368,7 +369,7 @@ export function buildDailyQuests(o: BuildOptions): BuildResult {
     const fromPool = !p.id.startsWith("tpl-");
     picked.push({
       id: uid(), goalId: g.id, name: p.name, minutes: p.minutes, action: p.action,
-      reason: p.reason, color: g.color, done: false, ...(fromPool ? { poolId: p.id } : {}),
+      reason: p.reason, color: g.color, done: false, ...(fromPool ? { poolId: p.id } : { fromTemplate: true }),
       ...(p.material ? { material: p.material } : {}),
       ...(p.steps ? { steps: p.steps } : {}),
       ...(p.doneWhen ? { doneWhen: p.doneWhen } : {}),
@@ -421,3 +422,29 @@ export function localCoachNote(o: { goals: PoolGoal[]; restMode: boolean; streak
   ];
   return lines[Math.abs(o.seed) % lines.length];
 }
+
+/**
+ * 맞춤 풀이 늦게 도착했을 때: 오늘 퀘스트 중 그 목표의 '기본 교본' 퀘스트(아직 안 한 것)를
+ * 같은 시간만큼 풀에서 고른 퀘스트로 바꿔 끼움. 바뀐 게 없으면 null.
+ */
+export function swapTemplateQuests(
+  todayQuests: PoolDayQuest[], goal: PoolGoal, days: DaysMap, today: string,
+  ddayOf: (d: string | null) => number | null,
+): PoolDayQuest[] | null {
+  const targets = todayQuests.filter((q) => q.goalId === goal.id && q.fromTemplate && !q.done);
+  if (targets.length === 0 || needsNewPool(goal)) return null;
+  const minutes = targets.reduce((s, q) => s + q.minutes, 0);
+  const { quests } = buildDailyQuests({
+    goals: [goal], days, today, avail: minutes, restMode: false, ddayOf,
+    excludePoolIds: todayQuests.filter((q) => q.poolId).map((q) => q.poolId as string),
+  });
+  const fresh = quests.filter((q) => !q.fromTemplate);
+  if (fresh.length === 0) return null;
+  const removeIds = new Set(targets.map((q) => q.id));
+  return [...todayQuests.filter((q) => !removeIds.has(q.id)), ...fresh];
+}
+
+/** 처음 풀을 받을 때 먼저(화면을 막고) 받을 목표 수. 나머지는 뒤에서 받아 교체 */
+export const FIRST_POOL_GOALS = 2;
+/** 한 번의 요청에 담는 최대 목표 수 (응답이 길어져 시간 초과되는 것을 막음) */
+export const MAX_GOALS_PER_REQUEST = 3;
